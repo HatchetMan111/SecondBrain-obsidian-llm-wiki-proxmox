@@ -7,7 +7,7 @@
 # SecondBrain Host-CLI
 set -u
 
-CLI_VERSION="2.0.0"
+CLI_VERSION="2.0.1"
 PROG="secondbrain"
 CTL_BIN="/usr/local/bin/secondbrain-ctl"
 INSTALLER_URL="${SECONDBRAIN_INSTALLER_URL:-https://raw.githubusercontent.com/HatchetMan111/SecondBrain-obsidian-llm-wiki-proxmox/main/install-obsidian-llm-wiki.sh}"
@@ -42,9 +42,9 @@ Aufruf:
   ${PROG} pending [VMID]                  Pending-Inbox sofort aktualisieren + anzeigen
   ${PROG} rescan [VMID]                   Syncthing-Rescan beider Vaults anstossen
   ${PROG} device list [VMID]              Geraete + ausstehende Anfragen auflisten
-  ${PROG} device add <ID> --name N --vault work|private|both [--vmid VMID]
-  ${PROG} device approve <ID> --name N --vault work|private|both [--vmid VMID]
-  ${PROG} device remove <ID> [--vmid VMID]
+  ${PROG} device add <ID> --name N --vault work|private|both [VMID]
+  ${PROG} device approve <ID> --name N --vault work|private|both [VMID]
+  ${PROG} device remove <ID> [VMID]
   ${PROG} agent status|enable|disable [VMID]
   ${PROG} tls status|on|off [VMID]        Web-UI-TLS (selbstsigniert) schalten
   ${PROG} backup [VMID] [--storage S]     Proxmox-Backup (vzdump, snapshot, zstd)
@@ -399,6 +399,8 @@ cmd_device() {
           *)
             if [ -z "$id" ]; then
               id="$1"; shift
+            elif [ -z "$vm_arg" ]; then
+              vm_arg="$1"; shift
             else
               err "Zu viele Argumente."; exit 2
             fi ;;
@@ -433,7 +435,9 @@ cmd_device() {
           -h|--help) usage; exit 0 ;;
           -*) err "Unbekannte Option: $1"; exit 2 ;;
           *)
-            if [ -z "$id" ]; then id="$1"; shift; else err "Zu viele Argumente."; exit 2; fi ;;
+            if [ -z "$id" ]; then id="$1"; shift
+            elif [ -z "$vm_arg" ]; then vm_arg="$1"; shift
+            else err "Zu viele Argumente."; exit 2; fi ;;
         esac
       done
       [ -n "$id" ] || { err "Device-ID fehlt."; exit 2; }

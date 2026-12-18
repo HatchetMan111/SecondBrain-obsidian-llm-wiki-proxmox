@@ -392,7 +392,7 @@ else
           jq --arg h "\$2a\$10\$$(printf '%s' "$plain" | base64 -w0)" '.password = $h' "$df" > "$ST/gui.json"
           cfg="$(find "$MK/sb/home/syncthing" -name config.xml 2>/dev/null | head -n1 || true)"
           if [[ -n "$cfg" && -f "$cfg" ]]; then
-            tlsval="$(jq -r '.tls // "false"' "$ST/gui.json")"
+            tlsval="$(jq -r '.useTLS // .tls // "false"' "$ST/gui.json")"
             sed -i -E "s/(<gui[^>]*tls=\")[a-z]+/\1${tlsval}/" "$cfg"
           fi
           if [[ "${MOCK_GUI_PUT_EMPTY:-0}" == "1" ]]; then
@@ -411,7 +411,7 @@ else
           jq --slurpfile p "$df" '. * $p[0]' "$ST/gui.json" > "$ST/gui.json.tmp" && mv "$ST/gui.json.tmp" "$ST/gui.json"
           cfg="$(find "$MK/sb/home/syncthing" -name config.xml 2>/dev/null | head -n1 || true)"
           if [[ -n "$cfg" && -f "$cfg" ]]; then
-            tlsval="$(jq -r '.tls // "false"' "$ST/gui.json")"
+            tlsval="$(jq -r '.useTLS // .tls // "false"' "$ST/gui.json")"
             sed -i -E "s/(<gui[^>]*tls=\")[a-z]+/\1${tlsval}/" "$cfg"
           fi
         else
@@ -912,7 +912,7 @@ run_ctl tls on
 assert_rc 0 "tls on: rc=0"
 assert_out_has "Web-UI-TLS aktiviert" "tls: on Ausgabe"
 assert_out_has "https://10.0.0.150:8384" "tls: https URL"
-if jq -e '.tls == true' "$STATE/gui.json" >/dev/null 2>&1; then pass "tls: gui.json tls=true"; else fail "tls: gui.json nicht umgestellt"; fi
+if jq -e '.useTLS == true' "$STATE/gui.json" >/dev/null 2>&1; then pass "tls: gui.json useTLS=true"; else fail "tls: gui.json nicht umgestellt"; fi
 assert_file_has "$SB/home/syncthing/.local/state/syncthing/config.xml" 'tls="true"' "tls: config.xml"
 run_ctl status
 assert_rc 0 "status mit TLS: rc=0"
@@ -921,7 +921,7 @@ assert_out_lacks "[FAIL]" "status mit TLS: kein FAIL"
 run_ctl tls off
 assert_rc 0 "tls off: rc=0"
 assert_out_has "Web-UI-TLS deaktiviert" "tls: off Ausgabe"
-if jq -e '.tls == false' "$STATE/gui.json" >/dev/null 2>&1; then pass "tls: gui.json tls=false"; else fail "tls: gui.json nicht zurueckgestellt"; fi
+if jq -e '.useTLS == false' "$STATE/gui.json" >/dev/null 2>&1; then pass "tls: gui.json useTLS=false"; else fail "tls: gui.json nicht zurueckgestellt"; fi
 assert_file_has "$SB/home/syncthing/.local/state/syncthing/config.xml" 'tls="false"' "tls: config.xml zurueck"
 run_ctl status
 assert_rc 0 "status nach TLS off: rc=0"

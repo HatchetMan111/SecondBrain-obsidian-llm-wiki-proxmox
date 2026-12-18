@@ -984,9 +984,9 @@ cmd_tls() {
     on|off)
       [ "$sub" = "on" ] && want="true"
       tmp="$(new_tmp)"
-      for _ in 1 2 3; do
-        # Nur tls per PATCH aendern - das Passwort-Hash in der GUI-Config bleibt unberuehrt.
-        printf '{"tls": %s}' "$want" > "$tmp"
+      for _ in 1 2 3 4 5; do
+        # Nur useTLS per PATCH aendern - das Passwort-Hash in der GUI-Config bleibt unberuehrt.
+        printf '{"useTLS": %s}' "$want" > "$tmp"
         curl_gui -sS --max-time 10 -X PATCH -H "X-API-Key: $API_KEY" \
           -H "Content-Type: application/json" --data-binary @"$tmp" -o /dev/null \
           -w '%{http_code}' "${GUI_BASE}/rest/config/gui" >/dev/null 2>&1 || true

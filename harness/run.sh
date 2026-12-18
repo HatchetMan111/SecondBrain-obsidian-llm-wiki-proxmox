@@ -710,7 +710,7 @@ assert_file_has "$STATE/pushed-ctl.sh" "SecondBrain Container-Helfer" "gepushte 
 assert_out_has "Zeitzone: Europe/Berlin" "Zeitzone in Ausgabe"
 assert_file_exists "$SB/hostbin/secondbrain" "Host-CLI installiert"
 assert_file_has "$SB/hostbin/secondbrain" "SecondBrain Host-CLI" "Host-CLI Inhalt"
-assert_file_has "$SB/hostbin/secondbrain" "CLI_VERSION=\"2.0.0\"" "Host-CLI Version 2.0.0"
+assert_file_has "$SB/hostbin/secondbrain" "CLI_VERSION=\"2.0.1\"" "Host-CLI Version 2.0.1"
 if [[ -x "$SB/hostbin/secondbrain" ]]; then pass "Host-CLI ausfuehrbar"; else fail "Host-CLI nicht ausfuehrbar"; fi
 assert_out_has "Host-CLI installiert: secondbrain status|doctor [VMID]" "Host-CLI-Meldung"
 assert_file_has "$STATE/pct-exec.txt" "bash /root/inner-setup.sh" "inner ausgefuehrt"
@@ -949,7 +949,7 @@ assert_out_has "secondbrain backup" "Hilfe nennt backup"
 assert_out_has "secondbrain update" "Hilfe nennt update"
 run_cli --version
 assert_rc 0 "secondbrain --version rc=0"
-assert_out_has "Host-CLI v2.0.0" "Version ausgegeben"
+assert_out_has "Host-CLI v2.0.1" "Version ausgegeben"
 
 begin "Host-CLI: Host-Speicher-Warnung und Backup-Job"
 reset_state
@@ -1125,6 +1125,11 @@ assert_file_has "$STATE/pct-exec.txt" "device approve $DEV_ID --name Handy --vau
 run_cli device remove "$DEV_ID" --vmid 150
 assert_rc 0 "device remove rc=0"
 assert_file_has "$STATE/pct-exec.txt" "device remove $DEV_ID" "device remove durchgereicht"
+: > "$STATE/pct-exec.txt"
+run_cli device add "$DEV_ID" --name "Pos VMID" --vault private 150
+assert_rc 0 "device add mit positionaler VMID rc=0"
+assert_file_has "$STATE/pct-exec.txt" "150 env " "positionale VMID verwendet"
+assert_file_has "$STATE/pct-exec.txt" "device add $DEV_ID --name Pos VMID --vault private" "device add positional durchgereicht"
 run_cli device add "kaputt" --vault work --vmid 150
 assert_rc 2 "ungueltige Device-ID -> rc=2"
 assert_out_has "Ungueltige Device-ID" "Meldung Device-ID"

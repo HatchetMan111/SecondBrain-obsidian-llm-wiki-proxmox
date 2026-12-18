@@ -559,13 +559,13 @@ bash harness/run.sh        # Outer-Installer (Mocks für pct/pvesm/pveam/whiptai
 bash harness/inner-run.sh  # Container-Setup in Sandbox (gemockte Syncthing-REST-API u. a.)
 ```
 
-`harness/run.sh` (316 Prüfungen) deckt CLI/Flags, Validierung, Storage-/Template-Auswahl
+`harness/run.sh` (319 Prüfungen) deckt CLI/Flags, Validierung, Storage-/Template-Auswahl
 (Debian 13/12, `CT_TEMPLATE`), Create- und Update-Pfade, Fehlerfälle, die interaktiven
 whiptail-Dialoge (unter PTY) sowie die Host-CLI `secondbrain` ab: Auto-Erkennung,
 Mehrdeutigkeit, gestoppter Container, Exit-Codes, Host-Speicher-/Backup-Job-Checks,
 `info/pair/pending/rescan/passwd`, `device add/list/approve/remove`, `agent`, `tls`,
 `backup` (vzdump) und `update` (Installer-Aufruf).
-`harness/inner-run.sh` (242 Prüfungen) prüft Erstinstallation, Update-Idempotenz,
+`harness/inner-run.sh` (244 Prüfungen) prüft Erstinstallation, Update-Idempotenz,
 GUI-Login (Bcrypt `$2a$`), Folder-API, Scaffolding, Cron-Dateien, Zeitzone, Logrotation,
 Version-Datei, `DEVICE-SETUP.md` sowie `secondbrain-ctl`: `status/doctor` (gesund +
 Fehlerfall, JSON, Host-Hinweise, Login-Hinweis), `info`, `pair`, `passwd`, `pending`,
@@ -577,7 +577,7 @@ jedem Push.
 
 ## Änderungen in v3.2.0 (Alltag, Pairing & Betrieb)
 
-- **Host-CLI erweitert** (`secondbrain-cli.sh` → `/usr/local/bin/secondbrain`, v2.0.0):
+- **Host-CLI erweitert** (`secondbrain-cli.sh` → `/usr/local/bin/secondbrain`, v2.0.1):
   `info`, `pair`, `passwd`, `pending`, `rescan`, `device list/add/approve/remove`,
   `agent status|enable|disable`, `tls status|on|off`, `backup`, `update`, `--json`,
   `--vmid` / `SECONDBRAIN_VMID`; `run_ctl` prüft den Helfer ohne zusätzlichen `pct exec`
@@ -600,8 +600,10 @@ jedem Push.
   wenn autonome Wartung ohne installierten Agenten aktiv ist; Logrotation für
   `/var/log/secondbrain-*.log` (`/etc/logrotate.d/secondbrain`, Paket `logrotate`).
 - **TLS**: `secondbrain tls on|off|status` schaltet die Syncthing-Web-UI auf
-  selbstsigniertes HTTPS um (per Config-`PATCH` ohne Passwort-Hash anzufassen);
-  `info`/`status`/`pair` zeigen die aktive URL.
+  selbstsigniertes HTTPS um (per Config-`PATCH` mit `useTLS`, ohne Passwort-Hash
+  anzufassen); `info`/`status`/`pair` zeigen die aktive URL. Die Login-Prüfung
+  akzeptiert nur Anmeldungen mit `Set-Cookie: sessionid-…` (Syncthing 1.29 liefert bei
+  falschem Passwort HTTP 200 statt 401 wie in 1.19).
 - **Pending/Rescan**: `secondbrain pending` führt `track-pending.sh` sofort aus und listet
   offene Quellen; `secondbrain rescan` stößt den Syncthing-Rescan beider Vaults an.
 - **Debian 13 als Default**: Template-Wahl `debian-13` → `debian-12` (vorher umgekehrt);
@@ -610,7 +612,7 @@ jedem Push.
   `doctor` sichtbar); `secondbrain update <VMID>` lädt den Installer und führt
   `--update <VMID> --non-interactive` aus.
 - **Doku & Tests**: README, `DEVICE-SETUP.md`, ShellCheck-Workflow um `secondbrain-ctl.sh`
-  erweitert; Outer-Harness **316/316**, Inner-Harness **242/242**.
+  erweitert; Outer-Harness **319/319**, Inner-Harness **244/244**.
 
 ## Änderungen in v3.1.0 (Komfort & Diagnose)
 
