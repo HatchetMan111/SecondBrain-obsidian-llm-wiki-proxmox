@@ -303,6 +303,7 @@ wfmt=""
 datafile=""
 headers=()
 userpass=""
+dump_headers=0
 args=("$@")
 i=0
 while (( i < ${#args[@]} )); do
@@ -313,6 +314,9 @@ while (( i < ${#args[@]} )); do
     -H|--header) headers+=("${args[$((i+1))]:-}"); i=$((i+2)) ;;
     -X|--request) method="${args[$((i+1))]:-}"; i=$((i+2)) ;;
     --data-binary|-d|--data) datafile="${args[$((i+1))]:-}"; i=$((i+2)) ;;
+    -D|--dump-header)
+      if [[ "${args[$((i+1))]:-}" == "-" ]]; then dump_headers=1; fi
+      i=$((i+2)) ;;
     -u|--user) userpass="${args[$((i+1))]:-}"; i=$((i+2)) ;;
     --max-time|-m) i=$((i+2)) ;;
     http://*|https://*) url="$a"; i=$((i+1)) ;;
@@ -332,7 +336,9 @@ if [[ -n "$userpass" ]]; then
   u="${userpass%%:*}"
   p="${userpass#*:}"
   expected="\$2a\$10\$$(printf '%s' "$p" | base64 -w0)"
-  if [[ "${MOCK_LOGIN_FAIL:-0}" == "1" ]]; then
+  if [[ "${MOCK_LOGIN_COOKIELESS:-0}" == "1" ]]; then
+    code=200
+  elif [[ "${MOCK_LOGIN_FAIL:-0}" == "1" ]]; then
     code=401
   elif [[ -f "$ST/gui.json" ]] && jq -e --arg u "$u" --arg pw "$expected" \
       '.user == $u and .password == $pw' "$ST/gui.json" >/dev/null 2>&1; then
@@ -504,8 +510,17 @@ else
   fi
 fi
 
+if [[ "$dump_headers" == "1" ]]; then
+  printf 'HTTP/1.1 %s Mock\r\n' "$code"
+  if [[ -n "$userpass" && "$code" == "200" && "${MOCK_LOGIN_COOKIELESS:-0}" != "1" ]]; then
+    printf 'Set-Cookie: sessionid-TEST=mocksession; Path=/\r\n'
+  else
+    printf 'Set-Cookie: CSRF-Token-TEST=abc; Path=/\r\n'
+  fi
+  printf '\r\n'
+fi
 if [[ -n "$wfmt" ]]; then
-  printf '%s' "$code"
+  printf '%s' "$wfmt" | sed "s/%{http_code}/${code}/"
   exit 0
 fi
 if (( code >= 400 )); then
@@ -706,7 +721,7 @@ begin "Inner: secondbrain-ctl status/doctor"
 run_ctl() {
   OUT="$(env -i PATH="$IBIN" HOME="$SB/home/root" TMPDIR="$SB/tmp" \
     MOCK_STATE="$STATE" MOCK_SB="$SB" MOCK_REAL_GIT="$REAL_GIT" \
-    MOCK_CT_IP="${MOCK_CT_IP:-10.0.0.150}" MOCK_LOGIN_FAIL="${MOCK_LOGIN_FAIL:-0}" \
+    MOCK_CT_IP="${MOCK_CT_IP:-10.0.0.150}" MOCK_LOGIN_FAIL="${MOCK_LOGIN_FAIL:-0}" MOCK_LOGIN_COOKIELESS="${MOCK_LOGIN_COOKIELESS:-0}" \
     SB_HOST_STORAGE="${SB_HOST_STORAGE:-}" SB_HOST_STORAGE_WARN="${SB_HOST_STORAGE_WARN:-0}" \
     SB_HOST_BACKUP="${SB_HOST_BACKUP:-}" SB_HOST_BACKUP_OK="${SB_HOST_BACKUP_OK:-0}" \
     SB_NEW_PASS="${SB_NEW_PASS:-}" \
@@ -950,6 +965,11 @@ MOCK_LOGIN_FAIL=0
 assert_rc 1 "Login-Fehler: rc=1"
 assert_out_has "[FAIL] Web-UI-Login fehlgeschlagen" "Login-Fehler: FAIL"
 assert_out_has "secondbrain passwd" "Login-Fehler: Hinweis auf passwd"
+
+MOCK_LOGIN_COOKIELESS=1 run_ctl doctor
+MOCK_LOGIN_COOKIELESS=0
+assert_rc 1 "Login ohne Session-Cookie (1.29-Fall): rc=1"
+assert_out_has "Web-UI-Login fehlgeschlagen (HTTP 200-ohne-session)" "Login ohne Cookie erkannt"
 
 echo "syncthing@syncthing.service" > "$STATE/inactive-services.txt"
 run_ctl status --json

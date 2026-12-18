@@ -133,9 +133,26 @@ api_send() {
   esac
 }
 
-gui_login_code() {
-  local u="${1:-$SYNC_GUI_USER}" p="${2:-$SYNC_GUI_PASS}"
-  curl_gui -s -o /dev/null -w '%{http_code}' --max-time 5 -u "${u}:${p}" "${GUI_BASE}/" 2>/dev/null || true
+# GET / mit HTTP-Basic-Auth: Syncthing 1.19 liefert bei falschem Passwort 401,
+# Syncthing 1.29 dagegen 200 (Login-Seite). Nur bei erfolgreicher Anmeldung
+# setzt Syncthing das Session-Cookie "sessionid-...".
+gui_login_test() {
+  local u="${1:-$SYNC_GUI_USER}" p="${2:-$SYNC_GUI_PASS}" out code
+  out="$(curl_gui -s -D - -o /dev/null -w '\n__CODE__%{http_code}' --max-time 5 -u "${u}:${p}" "${GUI_BASE}/" 2>/dev/null || true)"
+  case "$out" in
+    *__CODE__*) code="${out##*__CODE__}" ;;
+    *) printf '000'; return 0 ;;
+  esac
+  case "$code" in
+    200|302|303)
+      if printf '%s\n' "$out" | grep -qi '^set-cookie: sessionid-'; then
+        printf '%s' "$code"
+      else
+        printf '%s-ohne-session' "$code"
+      fi
+      ;;
+    *) printf '%s' "$code" ;;
+  esac
 }
 
 gui_login_ok() {
@@ -284,7 +301,7 @@ cmd_status() {
   fi
 
   # --- Web-UI-Login ---
-  http_code="$(gui_login_code)"
+  http_code="$(gui_login_test)"
   if gui_login_ok "$http_code"; then
     ok "Web-UI-Login funktioniert (User: $SYNC_GUI_USER)"
   else
@@ -518,7 +535,7 @@ cmd_passwd() {
       -H "Content-Type: application/json" --data-binary @"$tmp" -o /dev/null \
       -w '%{http_code}' "${GUI_BASE}/rest/config/gui" 2>/dev/null || true)"
     sleep 1
-    lc="$(gui_login_code "$cur_user" "$newpw")"
+    lc="$(gui_login_test "$cur_user" "$newpw")"
     if gui_login_ok "$lc"; then
       applied=1
       break

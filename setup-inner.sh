@@ -253,10 +253,28 @@ else
   # Nutzer bemerkt werden. Geprueft wird GET / (GUI) mit HTTP-Basic-Auth:
   # /rest/* ist CSRF-geschuetzt und liefert ohne CSRF-Token auch bei
   # korrekten Zugangsdaten 403, daher ist GET / der passende Auth-Test.
-  gui_login_code() {
-    curl -s -o /dev/null -w '%{http_code}' --max-time 3 \
+  # Syncthing 1.19 liefert bei falschem Passwort 401, Syncthing 1.29 dagegen
+  # 200 (Login-Seite) - belastbar ist deshalb das Session-Cookie: nur bei
+  # erfolgreicher Anmeldung setzt Syncthing "Set-Cookie: sessionid-...".
+  gui_login_test() {
+    local out code
+    out="$(curl -s -D - -o /dev/null -w '\n__CODE__%{http_code}' --max-time 5 \
       -u "$SYNC_GUI_USER:$SYNC_GUI_PASS" \
-      "http://127.0.0.1:${GUI_PORT}/" 2>/dev/null || true
+      "http://127.0.0.1:${GUI_PORT}/" 2>/dev/null || true)"
+    case "$out" in
+      *__CODE__*) code="${out##*__CODE__}" ;;
+      *) printf '000'; return 0 ;;
+    esac
+    case "$code" in
+      200|302|303)
+        if printf '%s\n' "$out" | grep -qi '^set-cookie: sessionid-'; then
+          printf '%s' "$code"
+        else
+          printf '%s-ohne-session' "$code"
+        fi
+        ;;
+      *) printf '%s' "$code" ;;
+    esac
   }
   gui_login_ok() {
     case "$1" in
@@ -266,7 +284,7 @@ else
   }
   GUI_TEST=""
   for _ in 1 2 3 4 5 6 7 8; do
-    GUI_TEST="$(gui_login_code)"
+    GUI_TEST="$(gui_login_test)"
     if gui_login_ok "$GUI_TEST"; then
       break
     fi
@@ -277,7 +295,7 @@ else
     systemctl restart syncthing@syncthing.service || true
     wait_syncthing_api 20 || true
     sleep 2
-    GUI_TEST="$(gui_login_code)"
+    GUI_TEST="$(gui_login_test)"
   fi
   if gui_login_ok "$GUI_TEST"; then
     log "Web-UI-Login verifiziert (User: $SYNC_GUI_USER)."
