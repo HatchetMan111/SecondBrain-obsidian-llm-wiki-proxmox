@@ -182,24 +182,47 @@ else
   # uebergebenen Bcrypt-Hash erneut -> Login unmoeglich). Daher hier Klartext
   # senden; die temporaere Datei ist nur fuer root lesbar (600) und wird
   # sofort geloescht.
-  TMP_GUI="$(mktemp)"
-  chmod 600 "$TMP_GUI"
-  if ! curl -fsS -H "X-API-Key: $API_KEY" \
-      "http://127.0.0.1:${GUI_PORT}/rest/config/gui" \
-    | jq --arg user "$SYNC_GUI_USER" --arg pass "$SYNC_GUI_PASS" --arg key "$API_KEY" \
-        '. + {enabled:true, address:"0.0.0.0:8384", user:$user, password:$pass, useTLS:false, sendBasicAuthPrompt:false, insecureAdminAccess:false, apiKey:$key}' \
-      > "$TMP_GUI"; then
-    rm -f "$TMP_GUI"
-    die "GUI-Konfiguration konnte nicht gelesen werden (REST /rest/config/gui)."
-  fi
+  #
+  # Der Wechsel der GUI-Adresse (127.0.0.1 -> 0.0.0.0) startet den GUI-Listener
+  # neu; dabei kann die PUT-Verbindung ohne Antwort abbrechen ("Empty reply").
+  # Deshalb nach dem PUT die Konfiguration zurueckslesen und ggf. wiederholen.
+  GUI_LAST_HTTP=""
+  apply_gui_config() {
+    local attempt tmp code
+    for attempt in 1 2 3; do
+      tmp="$(mktemp)"
+      chmod 600 "$tmp"
+      if ! curl -fsS -H "X-API-Key: $API_KEY" \
+          "http://127.0.0.1:${GUI_PORT}/rest/config/gui" \
+        | jq --arg user "$SYNC_GUI_USER" --arg pass "$SYNC_GUI_PASS" --arg key "$API_KEY" \
+            '. + {enabled:true, address:"0.0.0.0:8384", user:$user, password:$pass, useTLS:false, sendBasicAuthPrompt:false, insecureAdminAccess:false, apiKey:$key}' \
+          > "$tmp"; then
+        rm -f "$tmp"
+        log "GUI-Konfiguration konnte nicht gelesen werden (REST /rest/config/gui)."
+        return 1
+      fi
+      code="$(curl -sS -o /tmp/gui-put.response -w '%{http_code}' \
+        -H "X-API-Key: $API_KEY" -H 'Content-Type: application/json' \
+        -X PUT --data-binary @"$tmp" \
+        "http://127.0.0.1:${GUI_PORT}/rest/config/gui" 2>/dev/null || true)"
+      rm -f "$tmp" /tmp/gui-put.response
+      GUI_LAST_HTTP="${code:-000}"
+      wait_syncthing_api 15 || true
+      if curl -fsS -H "X-API-Key: $API_KEY" \
+          "http://127.0.0.1:${GUI_PORT}/rest/config/gui" 2>/dev/null \
+        | jq -e --arg user "$SYNC_GUI_USER" --arg key "$API_KEY" \
+            '.user == $user and .address == "0.0.0.0:8384" and .apiKey == $key and ((.password // "") | length > 0)' \
+          >/dev/null 2>&1; then
+        return 0
+      fi
+      log "GUI-Konfiguration noch nicht aktiv (Versuch $attempt/3, HTTP ${GUI_LAST_HTTP}) - wiederhole ..."
+      sleep 2
+    done
+    return 1
+  }
 
-  GUI_HTTP="$(curl -sS -o /tmp/gui-put.response -w '%{http_code}' \
-    -H "X-API-Key: $API_KEY" -H 'Content-Type: application/json' \
-    -X PUT --data-binary @"$TMP_GUI" \
-    "http://127.0.0.1:${GUI_PORT}/rest/config/gui" || true)"
-  rm -f "$TMP_GUI" /tmp/gui-put.response
-  if [ "$GUI_HTTP" != "200" ] && [ "$GUI_HTTP" != "204" ]; then
-    die "GUI-Konfiguration konnte nicht gespeichert werden (HTTP ${GUI_HTTP:-keine Antwort})."
+  if ! apply_gui_config; then
+    die "GUI-Konfiguration konnte nicht gespeichert werden (HTTP ${GUI_LAST_HTTP:-keine Antwort})."
   fi
 
   # Login sofort verifizieren, damit falsche Zugangsdaten nicht erst vom

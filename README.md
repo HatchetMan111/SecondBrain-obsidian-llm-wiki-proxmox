@@ -483,7 +483,8 @@ ShellCheck (`.github/workflows/shellcheck.yml`) prüft `install-obsidian-llm-wik
 - Web-UI-Login: Passwort wird als Klartext an die Syncthing-Config-API übergeben und von
   Syncthing gehasht (Syncthing 1.19 hasht einen übergebenen Bcrypt-Hash sonst erneut →
   Login unmöglich); Login-Check gegen `GET /` statt `/rest/system/status` (dort blockt
-  Syncthing ohne CSRF-Token mit 403)
+  Syncthing ohne CSRF-Token mit 403); GUI-Konfiguration wird nach dem PUT zurückgelesen
+  und bei leerer Antwort (Listener-Neustart) wiederholt
 - Debian-13/Syncthing-1.29-Kompatibilität: Config-Pfad wird dynamisch ermittelt
 - Update-Modus (`--update`) mit Idempotenz: keine Überschreibung von Vault-Inhalten,
   Zugangsdaten oder Folder-IDs; Git-Init committet nur neue Repos

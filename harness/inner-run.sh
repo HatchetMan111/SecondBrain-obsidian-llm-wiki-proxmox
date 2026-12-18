@@ -340,6 +340,10 @@ else
           cp "$df" "$ST/gui-put.json"
           plain="$(jq -r '.password' "$df")"
           jq --arg h "\$2a\$10\$$(printf '%s' "$plain" | base64 -w0)" '.password = $h' "$df" > "$ST/gui.json"
+          if [[ "${MOCK_GUI_PUT_EMPTY:-0}" == "1" ]]; then
+            echo "curl: (52) Empty reply from server" >&2
+            exit 52
+          fi
         else
           code=400
           body="invalid gui json"
@@ -637,6 +641,18 @@ run_inner
 assert_rc_nonzero "Abbruch bei GUI-PUT-Fehler"
 assert_out_has "GUI-Konfiguration konnte nicht gespeichert werden (HTTP 500)" "GUI-PUT-Fehlermeldung"
 assert_file_exists "$SB/root/setup.env" "setup.env unberuehrt"
+
+# =============================================================================
+# Test 7b: GUI-PUT bricht ohne Antwort ab (Listener-Neustart) -> Retry/Verifikation
+# =============================================================================
+begin "Inner: GUI-PUT mit leerer Antwort (Listener-Neustart)"
+reset_inner
+printf 'SYNC_GUI_USER=admin\nSYNC_GUI_PASS=geheim123\n' > "$SB/root/setup.env"
+INNER_ENV=(INNER_UPDATE=0 INNER_CTID=156 MOCK_GUI_PUT_EMPTY=1)
+run_inner
+assert_rc 0 "Setup trotz leerer PUT-Antwort erfolgreich"
+assert_out_has "Web-UI-Login verifiziert" "Login nach Retry verifiziert"
+assert_file_has "$STATE/gui-put.json" '"address": "0.0.0.0:8384"' "GUI-Konfiguration kam an"
 
 # =============================================================================
 # Test 8: Folder-API lehnt ab -> Abbruch
