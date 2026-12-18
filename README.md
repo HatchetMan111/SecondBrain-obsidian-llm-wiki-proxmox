@@ -19,8 +19,14 @@ dabei die "IDE", der LLM der "Programmierer", das Wiki die "Codebasis".
 - 🔁 **Update-Modus (`--update`)**: bestehende Container aktualisieren, ohne Vault-Inhalte,
   Syncthing-Zugangsdaten oder Folder-IDs anzutasten
 - 🤖 **Automatisierung**: `--non-interactive` mit Umgebungsvariablen, `--debug`, `--help`
-- 🩺 **Status-Check**: Host-CLI `secondbrain status [VMID]` / `secondbrain doctor [VMID]`
+- 🩺 **Host-CLI `secondbrain`**: `status`/`doctor` (inkl. Host-Speicher + Backup-Job),
+  `info`, `pair`, `passwd`, `pending`, `rescan`, `device list/add/approve/remove`,
+  `agent status/enable/disable`, `tls on/off`, `backup`, `update`, `--json`
   (automatische Container-Erkennung, Exit-Code für Scripts/Monitoring)
+- 🔗 **Geräte-Pairing per CLI**: Device-ID mit `--vault work|private|both` freigeben,
+  ausstehende Anfragen annehmen, Geräte entfernen – ohne manuelles Klicken in der Web-UI
+- 📦 **Debian 13 als Default**: neueres Syncthing (1.29 statt 1.19), `CT_TEMPLATE` erlaubt
+  `auto` (13 → 12), `debian-13` oder `debian-12`
 - 🕒 **Zeitzone vom Host**: der Container übernimmt die Zeitzone des Proxmox-Hosts
   (per `CT_TIMEZONE` überschreibbar) – Git-, Pending- und Log-Zeitstempel passen
 - 📁 **Zwei getrennte Vaults**: `work` und `private` – als getrennte Syncthing-Folder, sodass
@@ -91,9 +97,11 @@ vom Host übernommen. Ist die angefragte Disk größer als der freie Platz des g
 Storages, warnt der Installer (Thin-Provisioning) und fragt nach: „Nein“ führt zurück
 zur Storage-/Disk-Auswahl.
 
-Der Installer lädt das eigentliche Container-Setup (`setup-inner.sh`) aus diesem Repo
-und überträgt es per `pct push` in den Container. Bei lokalen Starts aus einem Checkout
-wird die Geschwisterdatei `setup-inner.sh` verwendet.
+Der Installer lädt das Container-Setup (`setup-inner.sh`), den Container-Helfer
+(`secondbrain-ctl.sh`) und die Host-CLI (`secondbrain-cli.sh`) aus diesem Repo und
+überträgt Setup/Helfer per `pct push` in den Container; die Host-CLI landet unter
+`/usr/local/bin/secondbrain`. Bei lokalen Starts aus einem Checkout werden die
+Geschwisterdateien verwendet.
 
 ## Optionen & nicht-interaktiver Betrieb
 
@@ -110,6 +118,9 @@ install-obsidian-llm-wiki.sh [OPTIONEN]
   -h, --help            Hilfe anzeigen
 ```
 
+Nach der Installation/Update steht auf dem Host die CLI `secondbrain` bereit
+(`secondbrain --help`).
+
 Umgebungsvariablen für `--non-interactive` (alle optional, mit Defaults):
 
 | Variable | Default | Bedeutung |
@@ -121,6 +132,7 @@ Umgebungsvariablen für `--non-interactive` (alle optional, mit Defaults):
 | `CT_GW` | leer | Gateway (nur bei statischer IP) |
 | `CT_NS` | `1.1.1.1` | Nameserver (nur bei statischer IP) |
 | `CT_STORAGE` | Thin-Pool bevorzugt | Storage mit `rootdir`-Content |
+| `CT_TEMPLATE` | `auto` (Debian 13, dann 12) | Template-Wahl: `auto`, `debian-13`, `debian-12` |
 | `CT_DISK` | `16G` | Disk-Größe, ganze GB zwischen 4 und 10000 |
 | `CT_TIMEZONE` | Zeitzone des Hosts (Fallback `Europe/Berlin`) | Zeitzone im Container, z. B. `Europe/Berlin` |
 | `CT_RAM` | `2048` | RAM in MB (512–131072) |
@@ -158,40 +170,74 @@ Was das Update macht:
 - erzeugt keinen Auto-Commit über ungespeicherte Nutzeränderungen (das übernimmt der 2h-Cron)
 - startet einen gestoppten Container vorher und schreibt `/root/DEVICE-SETUP.md` neu
 - setzt die Zeitzone erneut (vom Host bzw. `CT_TIMEZONE`) und aktualisiert
-  `/usr/local/bin/secondbrain-ctl` sowie die Host-CLI `/usr/local/bin/secondbrain`
+  `/usr/local/bin/secondbrain-ctl`, die Host-CLI `/usr/local/bin/secondbrain`,
+  `/etc/logrotate.d/secondbrain` und `/etc/secondbrain/version`
+- komfortabel direkt auf dem Host: `secondbrain update <VMID>`
 
-## Status prüfen (`secondbrain`)
+## Host-CLI `secondbrain` (Status, Pairing, Betrieb)
 
 Der Installer legt auf dem Proxmox-Host `/usr/local/bin/secondbrain` ab (bei Create und
-Update; eine fremde Datei gleichen Namens wird vorher nach `secondbrain.bak` gesichert):
+Update; eine fremde Datei gleichen Namens wird vorher nach `secondbrain.bak` gesichert).
+Ohne VMID wird der SecondBrain-Container automatisch erkannt (`/etc/pve/lxc/*.conf`
+bzw. `pct`-Description enthält „SecondBrain“); alternativ `--vmid <ID>` oder
+`SECONDBRAIN_VMID`. Alle Befehle benötigen root auf dem Proxmox-Host.
 
-```bash
-secondbrain status [VMID]    # kompakter Gesundheitscheck
-secondbrain doctor [VMID]    # ausführlich mit Größen, Git-Stand, Pending-Anzahl
-```
+| Befehl | Zweck |
+|---|---|
+| `secondbrain status [VMID] [--json]` | Kompakter Gesundheitscheck inkl. Host-Speicher |
+| `secondbrain doctor [VMID] [--json]` | Ausführlich: Details, Vault-Größen, Host-Speicher, Backup-Job |
+| `secondbrain info [VMID]` | Version, Web-UI-URL/User/Passwort, Device-ID, Sync-Adresse, Folder |
+| `secondbrain pair [VMID]` | Pairing-Anleitung + Server-Device-ID + Sync-Adresse |
+| `secondbrain passwd [VMID] [--password PW]` | Neues Web-UI-Passwort (sonst generiert), aktualisiert `setup.env` |
+| `secondbrain pending [VMID]` | `track-pending.sh` sofort ausführen + offene Quellen anzeigen |
+| `secondbrain rescan [VMID]` | Syncthing-Rescan beider Vaults anstoßen |
+| `secondbrain device list [VMID]` | Konfigurierte Geräte + ausstehende Anfragen |
+| `secondbrain device add <ID> --name "Laptop" --vault work\|private\|both [--vmid VMID]` | Gerät hinzufügen/aktualisieren und Ordner teilen |
+| `secondbrain device approve <ID> --name "Handy" --vault …` | Ausstehende Geräteanfrage annehmen (Adresse wird übernommen) |
+| `secondbrain device remove <ID> [--vmid VMID]` | Gerät aus Config und Ordnern entfernen |
+| `secondbrain agent status\|enable\|disable [VMID]` | Autonome Wartung steuern (prüft installierten Agenten) |
+| `secondbrain tls status\|on\|off [VMID]` | Web-UI-TLS (selbstsigniert) schalten |
+| `secondbrain backup [VMID] [--storage S]` | Proxmox-Backup (`vzdump --mode snapshot --compress zstd`) |
+| `secondbrain update [VMID]` | Installer-Update ausführen |
+| `secondbrain --help` / `--version` | Hilfe / CLI-Version |
 
-- Ohne VMID wird der SecondBrain-Container automatisch erkannt
-  (`pct config` Description enthält „SecondBrain“); bei mehreren Treffern listet die CLI
-  die Kandidaten und bittet um die VMID.
-- Der eigentliche Check läuft im Container über `/usr/local/bin/secondbrain-ctl`:
-  Dienste (`syncthing@syncthing`, `cron`), Syncthing-API/Version/Device-ID, Web-UI-Login
-  mit den Zugangsdaten aus `/root/setup.env`, Folder `work`/`private` inkl. Sync-Status
-  und Fehlern, Automation-Dateien (Cron, Git-Auto-Commit, Pending-Inbox), Speicher sowie
-  Vault-/Git-/Pending-Status.
-- Ausgabe mit `[ OK ]`, `[WARN]`, `[FAIL]`; Exit-Code `0` = kein FAIL, `1` = mindestens
-  ein FAIL (z. B. Dienst gestoppt) – nutzbar für Scripts/Monitoring.
+**Was `status`/`doctor` prüfen** (Container-Helfer `/usr/local/bin/secondbrain-ctl`):
+Dienste (`syncthing@syncthing`, `cron`), Syncthing-API/Version/Device-ID, Web-UI-Login mit
+den Zugangsdaten aus `/root/setup.env`, Folder `work`/`private` inkl. Sync-Status und
+Fehlern, Automation-Dateien (Cron, Git-Auto-Commit, Pending-Inbox), autonome Wartung,
+Logrotation, TLS-Status, Container-Speicher, Vault-/Git-/Pending-Status. Die Host-CLI
+ergänzt die Belegung des Proxmox-Storages (Thin-Pool-Warnung ab 90 %) und – bei `doctor` –
+ob ein Proxmox-Backup-Job den Container erfasst. Ausgabe mit `[ OK ]`, `[WARN]`, `[FAIL]`;
+Exit-Code `0` = kein FAIL, `1` = mindestens ein FAIL (z. B. Dienst gestoppt).
+`--json` liefert maschinenlesbares JSON (`ok`, `fails`, `warns`, `host`, `webui`, `user`,
+`timezone`, `version`, `checks[]`) für Monitoring/HA/Uptime Kuma.
+
+**Hinweise:**
+- Meldet `doctor` „Web-UI-Login fehlgeschlagen“, wurde das Passwort evtl. in der Web-UI
+  geändert → `secondbrain passwd <VMID>` setzt es neu und aktualisiert `/root/setup.env`.
+- **Work/Private-Trennung beim Pairing:** `--vault` ist Pflicht (`work`, `private` oder
+  `both`), damit private Vaults nicht versehentlich auf Arbeitsgeräten landen.
+- **Passwort:** `secondbrain info` zeigt es nur als root; `passwd` schreibt `setup.env`
+  mit Rechten `600`. Ohne `--password` wird ein 16-stelliges Passwort generiert.
+- **TLS:** `secondbrain tls on` aktiviert HTTPS der Syncthing-Web-UI mit selbstsigniertem
+  Zertifikat (Browser-Warnung bestätigen). Für Zugriff außerhalb des LAN ist ein
+  Reverse-Proxy (Caddy/nginx) mit eigenem Zertifikat die bessere Wahl; Standard bleibt
+  HTTP im LAN.
+- **Backup:** `secondbrain backup <VMID>` startet einen Snapshot-Backup-Lauf; für
+  regelmäßige Backups zusätzlich einen Proxmox-Backup-Job unter *Datacenter → Backups*
+  anlegen (wird von `doctor` geprüft).
 - Ist der Helfer im Container noch nicht vorhanden (alte Installation), hilft ein
   Installer-Lauf mit `--update <VMID>`.
 
-## Was das Script Schritt für Schritt macht
+## Was das Script Schritt für Schritt macht## Was das Script Schritt für Schritt macht
 
 1. **Prüfungen**: läuft auf einem Proxmox-Host? als root? (prüft `pveversion`, `pct`, `pvesh`, `pvesm`, `pveam`, `qm`); ermittelt die Host-Zeitzone (`timedatectl`, Fallback `/etc/timezone`, überschreibbar per `CT_TIMEZONE`)
 2. **Parameter**: whiptail-Dialoge mit Defaults, Sofort-Validierung, Speicherwarnung bei zu großer Disk (Nein = zurück zur Auswahl) und Zusammenfassung mit Zeitzone
-3. **Template**: wählt das neueste passende `debian-12-standard` (Fallback: `debian-13-standard`) für die Host-Architektur und lädt es bei Bedarf in den `vztmpl`-Storage
+3. **Template**: wählt das neueste passende `debian-13-standard` (Fallback: `debian-12-standard`; per `CT_TEMPLATE` überschreibbar) für die Host-Architektur und lädt es bei Bedarf in den `vztmpl`-Storage
 4. **Container**: `pct create` – unprivilegiert, `--onboot 1`, `--features nesting=1,keyctl=1`,
    Thin-Pool-Storage bevorzugt, `--start 1`
 5. **Software im Container**: installiert `syncthing`, `git`, `jq`, `curl`, `cron`,
-   `ca-certificates` (mit Retry für `apt-get update`) und setzt die Zeitzone
+   `logrotate`, `ca-certificates` (mit Retry für `apt-get update`) und setzt die Zeitzone
    (`timedatectl set-timezone`, Fallback `/usr/share/zoneinfo`-Symlink + `/etc/timezone`)
 6. **Syncthing**: eigener Systembenutzer `syncthing`, systemd-Drop-in, Web-UI mit Auth auf
    `0.0.0.0:8384` (Passwort wird über die Syncthing-Config-API gesetzt – Syncthing hasht es
@@ -214,12 +260,14 @@ secondbrain doctor [VMID]    # ausführlich mit Größen, Git-Stand, Pending-Anz
    Git-Initial-Commit läuft als User `syncthing` (konsistente Ownership).
 8. **Inbox (Pending)**: `pending.md` je Vault + stündlicher Cron (`track-pending.sh`, läuft als
    `syncthing`), der neue Quellen aus `raw/` automatisch als To-do-Liste einträgt
-9. **Backups + Automation**: Git-Auto-Commit (alle 2h, als `syncthing`), optionale tägliche
-   autonome Wartung (Lint/Digest per KI-Agent-Cron, standardmäßig deaktiviert;
-   `/etc/secondbrain/` wird für `touch /etc/secondbrain/autonomous` angelegt)
-10. **Abschluss**: installiert die Host-CLI `/usr/local/bin/secondbrain`, prüft die Web-UI
-    vom Host aus (HTTP-Check), zeigt Syncthing-URL, Zugangsdaten, Server-Device-ID,
-    Folder-IDs und eine vollständige Geräte-Anleitung
+9. **Backups + Automation**: Git-Auto-Commit (alle 2h, als `syncthing`), Logrotation
+   (`/etc/logrotate.d/secondbrain`), Installationsversion (`/etc/secondbrain/version`),
+   optionale tägliche autonome Wartung (Lint/Digest per KI-Agent-Cron, standardmäßig
+   deaktiviert; steuerbar mit `secondbrain agent enable|disable <VMID>`)
+10. **Abschluss**: installiert den Container-Helfer `/usr/local/bin/secondbrain-ctl` und
+    die Host-CLI `/usr/local/bin/secondbrain`, prüft die Web-UI vom Host aus (HTTP-Check),
+    zeigt Syncthing-URL, Zugangsdaten, Server-Device-ID, Folder-IDs und eine vollständige
+    Geräte-Anleitung (inkl. Host-Befehlsübersicht)
     (liegt im Container unter `/root/DEVICE-SETUP.md`, Rechte `600`,
     Abruf mit `pct pull <VMID> /root/DEVICE-SETUP.md .`)
 
@@ -452,8 +500,9 @@ Drei unabhängige Schichten:
    Dateien sind im Syncthing-Web-UI wiederherstellbar.
 2. **Git-Auto-Commit** (alle 2h) je Vault – History ansehen mit
    `git -C /srv/vaults/work log --oneline`. Log: `/var/log/secondbrain-vault-git.log`.
-3. **Proxmox-Backup** (ZFS-Snapshot): Backup-Job unter *Datacenter → Backups* anlegen
-   oder direkt `vzdump <VMID> --mode snapshot --compress zstd`.
+3. **Proxmox-Backup** (Snapshot): Backup-Job unter *Datacenter → Backups* anlegen
+   (wird von `secondbrain doctor <VMID>` geprüft) oder direkt auf dem Host:
+   `secondbrain backup <VMID>` (bzw. `secondbrain backup <VMID> --storage <storage>`).
 
 ## Ressourcen-Empfehlung
 
@@ -479,10 +528,11 @@ Syncthing-Versionen.
 - **Zeitzone**: Der Container erhält die Zeitzone des Hosts (Fallback `Europe/Berlin`),
   z. B. `CT_TIMEZONE=Europe/Berlin`. Ungültige Werte werden abgelehnt; eine unbekannte
   Zone im Container führt nur zu einer Warnung.
-- **Debian-Template**: Bevorzugt wird `debian-12-standard` (Syncthing 1.19, Config unter
-  `~/.config/syncthing`), Fallback `debian-13-standard` (Syncthing 1.29, Config unter
-  `~/.local/state/syncthing`). Der Installer ermittelt den aktiven Config-Pfad über
-  `syncthing serve --paths` und kommt mit beiden Varianten zurecht.
+- **Debian-Template**: Standard ist `debian-13-standard` (Syncthing 1.29, Config unter
+  `~/.local/state/syncthing`), Fallback `debian-12-standard` (Syncthing 1.19, Config unter
+  `~/.config/syncthing`). Mit `CT_TEMPLATE=debian-12` bzw. `debian-13` lässt sich die Wahl
+  festlegen. Der Installer ermittelt den aktiven Config-Pfad über `syncthing serve --paths`
+  und kommt mit beiden Varianten zurecht.
 - **Firewall/Netz**: Web-UI `8384/tcp`, Syncthing-Sync `22000/tcp` (und `22000/udp` für QUIC,
   Discovery `21027/udp`). Ohne TLS ist die Web-UI nur für das LAN gedacht.
 - **Statische IP**: nur mit CIDR (`192.168.1.50/24`); Gateway/Nameserver werden separat
@@ -492,6 +542,13 @@ Syncthing-Versionen.
 - **Unprivileged LXC**: Container läuft unprivilegiert; `/srv/vaults` gehört dem
   Systembenutzer `syncthing`. Git-Commits und Pending-Cron laufen aus Ownership-Gründen
   als `syncthing`, die optionale Wartung als root mit anschließendem `chown`.
+- **Autonome Wartung**: `secondbrain agent enable <VMID>` aktiviert den täglichen
+  Lint/Digest-Cron – nur sinnvoll, wenn im Container ein Agent (`opencode`, `claude` oder
+  `codex`) installiert und angemeldet ist. `doctor` warnt, wenn die Wartung ohne Agent
+  aktiv ist. Logs: `/var/log/secondbrain-maintain.log` (logrotiert).
+- **Web-UI-TLS**: Standard ist HTTP nur im LAN. `secondbrain tls on <VMID>` schaltet
+  selbstsigniertes HTTPS der Syncthing-Web-UI (Port 8384); Browser zeigen dann eine
+  Zertifikatswarnung. `secondbrain info`/`status` zeigen die aktive URL an.
 
 ## Tests & Entwicklung
 
@@ -502,16 +559,58 @@ bash harness/run.sh        # Outer-Installer (Mocks für pct/pvesm/pveam/whiptai
 bash harness/inner-run.sh  # Container-Setup in Sandbox (gemockte Syncthing-REST-API u. a.)
 ```
 
-`harness/run.sh` deckt CLI/Flags, Validierung, Storage-/Template-Auswahl, Create- und
-Update-Pfade, Fehlerfälle und die interaktiven whiptail-Dialoge (unter PTY) ab.
-`harness/inner-run.sh` prüft Erstinstallation, Update-Idempotenz, GUI-Login (Bcrypt `$2a$`),
-Folder-API, Scaffolding, Cron-Dateien, Zeitzone, `secondbrain-ctl` (gesund + Fehlerfall)
-und `DEVICE-SETUP.md`. Zusätzlich deckt `harness/run.sh` Zeitzone, Speicherwarnung
-(interaktiv/non-interaktiv) und die Host-CLI `secondbrain` (Auto-Erkennung, Mehrdeutigkeit,
-gestoppter Container, Exit-Codes) ab.
+`harness/run.sh` (316 Prüfungen) deckt CLI/Flags, Validierung, Storage-/Template-Auswahl
+(Debian 13/12, `CT_TEMPLATE`), Create- und Update-Pfade, Fehlerfälle, die interaktiven
+whiptail-Dialoge (unter PTY) sowie die Host-CLI `secondbrain` ab: Auto-Erkennung,
+Mehrdeutigkeit, gestoppter Container, Exit-Codes, Host-Speicher-/Backup-Job-Checks,
+`info/pair/pending/rescan/passwd`, `device add/list/approve/remove`, `agent`, `tls`,
+`backup` (vzdump) und `update` (Installer-Aufruf).
+`harness/inner-run.sh` (242 Prüfungen) prüft Erstinstallation, Update-Idempotenz,
+GUI-Login (Bcrypt `$2a$`), Folder-API, Scaffolding, Cron-Dateien, Zeitzone, Logrotation,
+Version-Datei, `DEVICE-SETUP.md` sowie `secondbrain-ctl`: `status/doctor` (gesund +
+Fehlerfall, JSON, Host-Hinweise, Login-Hinweis), `info`, `pair`, `passwd`, `pending`,
+`rescan`, `device`-Befehle, `agent` und `tls`.
 
 ShellCheck (`.github/workflows/shellcheck.yml`) prüft `install-obsidian-llm-wiki.sh`,
-`setup-inner.sh`, `secondbrain-cli.sh` und die Harness-Scripts bei jedem Push.
+`setup-inner.sh`, `secondbrain-cli.sh`, `secondbrain-ctl.sh` und die Harness-Scripts bei
+jedem Push.
+
+## Änderungen in v3.2.0 (Alltag, Pairing & Betrieb)
+
+- **Host-CLI erweitert** (`secondbrain-cli.sh` → `/usr/local/bin/secondbrain`, v2.0.0):
+  `info`, `pair`, `passwd`, `pending`, `rescan`, `device list/add/approve/remove`,
+  `agent status|enable|disable`, `tls status|on|off`, `backup`, `update`, `--json`,
+  `--vmid` / `SECONDBRAIN_VMID`; `run_ctl` prüft den Helfer ohne zusätzlichen `pct exec`
+  (schneller auf belasteten Hosts) und reicht Host-Checks per `env` in den Container.
+- **Container-Helfer als eigene Datei** (`secondbrain-ctl.sh`, v2.0.0, shellcheck-geprüft):
+  vom Installer nach `/usr/local/bin/secondbrain-ctl` gepusht statt im `setup-inner.sh`-
+  Heredoc; neue Befehle `info`, `passwd`, `pending`, `rescan`, `pair`, `device …`,
+  `agent …`, `tls …` sowie `--json` für `status`/`doctor`.
+- **Geräte-Pairing**: `device add`/`approve` mit Pflicht-`--vault work|private|both`
+  (Schutz vor versehentlicher Private-Freigabe), Pending-Adresse wird übernommen,
+  Konfiguration wird zurückgelesen und verifiziert; `device remove` bereinigt Gerät und
+  Ordner; `device list` zeigt Geräte + ausstehende Anfragen inkl. Approve-Befehl.
+- **Passwort & Info**: `secondbrain passwd` generiert/übernimmt ein neues Web-UI-Passwort,
+  verifiziert den Login und aktualisiert `/root/setup.env` (Rechte 600); `doctor` weist
+  bei Login-Fehler auf ein evtl. in der Web-UI geändertes Passwort hin.
+- **Host-Speicher & Backup**: `status`/`doctor` prüfen die Belegung des CT-Storages via
+  `pvesm status` und warnen ab 90 % (Thin-Pool); `doctor` prüft, ob ein Proxmox-Backup-Job
+  den Container erfasst; `secondbrain backup <VMID>` startet `vzdump` (snapshot, zstd).
+- **Automation**: `secondbrain agent status|enable|disable`; `doctor`/`status` warnen,
+  wenn autonome Wartung ohne installierten Agenten aktiv ist; Logrotation für
+  `/var/log/secondbrain-*.log` (`/etc/logrotate.d/secondbrain`, Paket `logrotate`).
+- **TLS**: `secondbrain tls on|off|status` schaltet die Syncthing-Web-UI auf
+  selbstsigniertes HTTPS um (per Config-`PATCH` ohne Passwort-Hash anzufassen);
+  `info`/`status`/`pair` zeigen die aktive URL.
+- **Pending/Rescan**: `secondbrain pending` führt `track-pending.sh` sofort aus und listet
+  offene Quellen; `secondbrain rescan` stößt den Syncthing-Rescan beider Vaults an.
+- **Debian 13 als Default**: Template-Wahl `debian-13` → `debian-12` (vorher umgekehrt);
+  `CT_TEMPLATE=auto|debian-13|debian-12` (ungültige Werte werden abgelehnt).
+- **Version & Update**: Installer schreibt `/etc/secondbrain/version` (in `info`/`status`/
+  `doctor` sichtbar); `secondbrain update <VMID>` lädt den Installer und führt
+  `--update <VMID> --non-interactive` aus.
+- **Doku & Tests**: README, `DEVICE-SETUP.md`, ShellCheck-Workflow um `secondbrain-ctl.sh`
+  erweitert; Outer-Harness **316/316**, Inner-Harness **242/242**.
 
 ## Änderungen in v3.1.0 (Komfort & Diagnose)
 

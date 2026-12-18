@@ -150,7 +150,15 @@ local             dir     active        98497780        46610528        51887252
 EOF
     ;;
   status)
-    printf 'Name Type Status\nlocal dir active\n'
+    if [[ -f "$ST/pvesm-status.txt" ]]; then
+      cat "$ST/pvesm-status.txt"
+    else
+      cat <<'EOF'
+Name                    Type     Status     Total (KiB)      Used (KiB) Available (KiB)        %
+local                    dir     active        71126168        43556288        23911128   61.24%
+local-lvm            lvmthin     active       165195776       138731412        26464363   83.98%
+EOF
+    fi
     ;;
   *)
     exit 0
@@ -258,6 +266,7 @@ case "$cmd" in
     name="$(printf '%s' "$row" | awk '{print $3}')"
     [[ -n "$name" ]] || name="ct${id}"
     printf 'hostname: %s\n' "$name"
+    printf 'rootfs: local-lvm:vm-%s-disk-0,size=16G\n' "$id"
     if [[ -f "$ST/pct-desc-${id}.txt" ]]; then
       printf 'description: %s\n' "$(cat "$ST/pct-desc-${id}.txt")"
     fi
@@ -305,8 +314,9 @@ case "$cmd" in
     src="${2:-}"
     dest="${3:-}"
     case "$dest" in
-      /root/setup.env)      cp "$src" "$ST/pushed-setup.env" 2>/dev/null || true ;;
-      /root/inner-setup.sh) cp "$src" "$ST/pushed-inner.sh"  2>/dev/null || true ;;
+      /root/setup.env)               cp "$src" "$ST/pushed-setup.env" 2>/dev/null || true ;;
+      /root/inner-setup.sh)          cp "$src" "$ST/pushed-inner.sh"  2>/dev/null || true ;;
+      /usr/local/bin/secondbrain-ctl) cp "$src" "$ST/pushed-ctl.sh"   2>/dev/null || true ;;
     esac
     ;;
   exec)
@@ -330,11 +340,11 @@ case "$cmd" in
       *"systemctl status"*|*"journalctl"*)
         echo "mock: active (running)"
         ;;
-      *"test -x /usr/local/bin/secondbrain-ctl"*)
-        if [[ "${MOCK_NO_CTL_HELPER:-0}" == "1" ]]; then exit 1; fi
-        exit 0
-        ;;
-      *"/usr/local/bin/secondbrain-ctl status"|*"/usr/local/bin/secondbrain-ctl doctor")
+      *"secondbrain-ctl "*)
+        if [[ "${MOCK_NO_CTL_HELPER:-0}" == "1" ]]; then
+          echo "lxc-attach: mock: Failed to exec /usr/local/bin/secondbrain-ctl" >&2
+          exit 127
+        fi
         if [[ -f "$ST/secondbrain-ctl.out" ]]; then
           cat "$ST/secondbrain-ctl.out"
         else
@@ -413,8 +423,12 @@ if [[ -n "$wfmt" ]]; then
   exit 0
 fi
 if [[ -n "$out" && "$out" != "/dev/null" ]]; then
-  if [[ "$*" == *"setup-inner.sh"* && -n "${MOCK_INNER_FETCH_FILE:-}" ]]; then
+  if [[ "$*" == *"install-obsidian-llm-wiki.sh"* && -n "${MOCK_INSTALLER_FETCH_FILE:-}" ]]; then
+    cp "$MOCK_INSTALLER_FETCH_FILE" "$out"
+  elif [[ "$*" == *"setup-inner.sh"* && -n "${MOCK_INNER_FETCH_FILE:-}" ]]; then
     cp "$MOCK_INNER_FETCH_FILE" "$out"
+  elif [[ "$*" == *"secondbrain-ctl.sh"* && -n "${MOCK_CTL_FETCH_FILE:-}" ]]; then
+    cp "$MOCK_CTL_FETCH_FILE" "$out"
   elif [[ "$*" == *"secondbrain-cli.sh"* && -n "${MOCK_CLI_FETCH_FILE:-}" ]]; then
     cp "$MOCK_CLI_FETCH_FILE" "$out"
   else
@@ -422,6 +436,20 @@ if [[ -n "$out" && "$out" != "/dev/null" ]]; then
   fi
 fi
 exit "${MOCK_CURL_RC:-0}"
+MOCK
+
+write_mock vzdump <<'MOCK'
+#!/usr/bin/env bash
+HS="$(dirname "$(readlink -f "$0")")"
+MK="$(dirname "$HS")"
+ST="$MK/state"
+printf 'vzdump %s\n' "$*" >> "$ST/vzdump-calls.txt"
+if [[ "${MOCK_VZDUMP_FAIL:-0}" == "1" ]]; then
+  echo "mock: vzdump fehlgeschlagen" >&2
+  exit 1
+fi
+echo "mock: vzdump ok"
+exit 0
 MOCK
 
 write_mock whiptail <<'MOCK'
@@ -499,6 +527,10 @@ reset_state() {
   : > "$STATE/whiptail-calls.txt"
   : > "$STATE/timedatectl-calls.txt"
   rm -f "$STATE/secondbrain-ctl.out" "$STATE/secondbrain-ctl.rc" "$STATE"/pct-desc-*.txt
+  rm -f "$STATE/vzdump-calls.txt" "$STATE/pvesm-status.txt" "$STATE/pushed-ctl.sh"
+  CLI_ENV=()
+  CLI_LXC_DIR=""
+  CLI_JOBS_CFG=""
   echo vmbr0 > "$STATE/bridges.txt"
   cat > "$STATE/pvesm-rootdir.txt" <<'EOF'
 Name             Type     Status           Total            Used       Available        %
@@ -612,7 +644,7 @@ expect_fail() { # desc pattern env...
 # =============================================================================
 
 begin "Statik: Syntax + kein Base64-Altblock"
-if bash -n "$OUTER" && bash -n "$INNER_SRC" && bash -n "$REPO/secondbrain-cli.sh"; then pass "bash -n fuer alle Scripts"; else fail "bash -n"; fi
+if bash -n "$OUTER" && bash -n "$INNER_SRC" && bash -n "$REPO/secondbrain-cli.sh" && bash -n "$REPO/secondbrain-ctl.sh"; then pass "bash -n fuer alle Scripts"; else fail "bash -n"; fi
 if grep -q "INNER_SETUP_START" "$OUTER"; then fail "Base64-Altblock noch im Installer"; else pass "kein Base64-Altblock im Installer"; fi
 if grep -q "syncthing generate" "$INNER_SRC"; then pass "inner nutzt syncthing generate"; else fail "inner generate fehlt"; fi
 
@@ -621,7 +653,7 @@ reset_state
 CASE_ARGS=(--version)
 run_outer
 assert_rc 0 "Version rc=0"
-assert_out_has "Installer v3.1.0" "Version ausgegeben"
+assert_out_has "Installer v3.2.0" "Version ausgegeben"
 reset_state
 CASE_ARGS=(--help)
 run_outer
@@ -631,6 +663,8 @@ assert_out_has "--non-interactive" "Hilfe nennt --non-interactive"
 assert_out_has "CT_STORAGE" "Hilfe nennt CT_STORAGE"
 assert_out_has "CT_TIMEZONE" "Hilfe nennt CT_TIMEZONE"
 assert_out_has "secondbrain status" "Hilfe nennt Host-CLI"
+assert_out_has "CT_TEMPLATE" "Hilfe nennt CT_TEMPLATE"
+assert_out_has "device" "Hilfe nennt device-Befehle"
 reset_state
 CASE_ARGS=(--bogus)
 run_outer
@@ -660,18 +694,23 @@ assert_file_has "$STATE/pct-create-args.txt" "--net0 name=eth0,bridge=vmbr0,ip=1
 assert_file_has "$STATE/pct-create-args.txt" "--nameserver 1.1.1.1" "pct create: Nameserver"
 assert_file_has "$STATE/pct-create-args.txt" "--start 1" "pct create: start=1"
 assert_file_has "$STATE/pct-create-args.txt" "--hostname testbrain" "pct create: Hostname"
-assert_file_has "$STATE/pct-create-args.txt" "local:vztmpl/debian-12-standard_12.9-1_amd64.tar.zst" "Template gewaehlt (Debian 12, neueste, amd64)"
+assert_file_has "$STATE/pct-create-args.txt" "local:vztmpl/debian-13-standard_13.1-1_amd64.tar.zst" "Template gewaehlt (Debian 13, neueste, amd64)"
 assert_file_lacks "$STATE/pct-create-args.txt" "--ssh-public-keys" "kein SSH-Key uebergeben"
-assert_file_has "$STATE/pveam-download.txt" "debian-12-standard_12.9-1_amd64.tar.zst" "Template heruntergeladen"
+assert_file_has "$STATE/pveam-download.txt" "debian-13-standard_13.1-1_amd64.tar.zst" "Template heruntergeladen"
 assert_file_has "$STATE/pct-push.txt" "/root/inner-setup.sh" "inner-setup.sh gepusht"
 assert_file_has "$STATE/pct-push.txt" "/root/setup.env" "setup.env gepusht"
 assert_file_has "$STATE/pushed-setup.env" "SYNC_GUI_PASS=supersecret" "Passwort in setup.env"
 assert_file_has "$STATE/pct-exec.txt" "INNER_UPDATE=0" "inner mit INNER_UPDATE=0"
 assert_file_has "$STATE/pct-exec.txt" "INNER_CTID=150" "inner mit INNER_CTID=150"
 assert_file_has "$STATE/pct-exec.txt" "INNER_TIMEZONE=Europe/Berlin" "inner mit INNER_TIMEZONE=Europe/Berlin"
+assert_file_has "$STATE/pct-exec.txt" "INNER_VERSION=3.2.0" "inner mit INNER_VERSION=3.2.0"
+assert_file_has "$STATE/pct-push.txt" "/usr/local/bin/secondbrain-ctl" "secondbrain-ctl gepusht"
+assert_file_exists "$STATE/pushed-ctl.sh" "secondbrain-ctl Inhalt uebertragen"
+assert_file_has "$STATE/pushed-ctl.sh" "SecondBrain Container-Helfer" "gepushte ctl ist neu"
 assert_out_has "Zeitzone: Europe/Berlin" "Zeitzone in Ausgabe"
 assert_file_exists "$SB/hostbin/secondbrain" "Host-CLI installiert"
 assert_file_has "$SB/hostbin/secondbrain" "SecondBrain Host-CLI" "Host-CLI Inhalt"
+assert_file_has "$SB/hostbin/secondbrain" "CLI_VERSION=\"2.0.0\"" "Host-CLI Version 2.0.0"
 if [[ -x "$SB/hostbin/secondbrain" ]]; then pass "Host-CLI ausfuehrbar"; else fail "Host-CLI nicht ausfuehrbar"; fi
 assert_out_has "Host-CLI installiert: secondbrain status|doctor [VMID]" "Host-CLI-Meldung"
 assert_file_has "$STATE/pct-exec.txt" "bash /root/inner-setup.sh" "inner ausgefuehrt"
@@ -727,7 +766,7 @@ run_outer
 assert_rc 0 "Create erfolgreich"
 assert_file_has "$STATE/pct-create-args.txt" "--rootfs daten:16" "daten (dir) vor local bevorzugt"
 
-begin "Template: Fallback Debian 13 + Custom Disk"
+begin "Template: nur Debian 13 + Custom Disk"
 reset_state
 cat > "$STATE/pveam-available.txt" <<'EOF'
 system  debian-13-standard_13.1-1_amd64.tar.zst
@@ -737,12 +776,45 @@ CASE_ENV=(CT_ID=153 CT_IP=dhcp SYNC_PASS=x CT_DISK=8G)
 CASE_ARGS=(--non-interactive)
 run_outer
 assert_rc 0 "Create erfolgreich"
-assert_file_has "$STATE/pct-create-args.txt" "local:vztmpl/debian-13-standard_13.1-1_amd64.tar.zst" "Debian-13-Fallback"
+assert_file_has "$STATE/pct-create-args.txt" "local:vztmpl/debian-13-standard_13.1-1_amd64.tar.zst" "Debian 13 gewaehlt"
 assert_file_has "$STATE/pct-create-args.txt" "--rootfs local-lvm:8" "Disk 8G -> 8"
+
+begin "Template: nur Debian 12 verfuegbar -> Fallback 12"
+reset_state
+cat > "$STATE/pveam-available.txt" <<'EOF'
+system  debian-12-standard_12.7-1_amd64.tar.zst
+system  debian-12-standard_12.9-1_amd64.tar.zst
+EOF
+CASE_ENV=(CT_ID=153 CT_IP=dhcp SYNC_PASS=x)
+CASE_ARGS=(--non-interactive)
+run_outer
+assert_rc 0 "Create mit Debian 12 erfolgreich"
+assert_file_has "$STATE/pct-create-args.txt" "local:vztmpl/debian-12-standard_12.9-1_amd64.tar.zst" "Debian-12-Fallback"
+
+begin "Template: CT_TEMPLATE=debian-12 erzwingt Debian 12"
+reset_state
+CASE_ENV=(CT_ID=153 CT_IP=dhcp SYNC_PASS=x CT_TEMPLATE=debian-12)
+CASE_ARGS=(--non-interactive)
+run_outer
+assert_rc 0 "Create mit CT_TEMPLATE=debian-12"
+assert_file_has "$STATE/pct-create-args.txt" "local:vztmpl/debian-12-standard_12.9-1_amd64.tar.zst" "Debian 12 trotz 13-Verfuegbarkeit"
+
+begin "Template: CT_TEMPLATE=debian-12 ohne 12-Template -> Fehler"
+reset_state
+cat > "$STATE/pveam-available.txt" <<'EOF'
+system  debian-13-standard_13.1-1_amd64.tar.zst
+EOF
+CASE_ENV=(CT_ID=153 CT_IP=dhcp SYNC_PASS=x CT_TEMPLATE=debian-12)
+CASE_ARGS=(--non-interactive)
+run_outer
+assert_rc_nonzero "Fehler bei fehlendem Wunsch-Template"
+assert_out_has "Kein passendes Debian-Template gefunden" "klare Meldung"
+
+expect_fail "CT_TEMPLATE ungueltig" "Ungueltiges CT_TEMPLATE" CT_ID=150 CT_IP=dhcp SYNC_PASS=x CT_TEMPLATE=ubuntu
 
 begin "Template: vorhandenes Template wird nicht erneut geladen"
 reset_state
-printf 'local:vztmpl/debian-12-standard_12.9-1_amd64.tar.zst\n' > "$STATE/pveam-list-local.txt"
+printf 'local:vztmpl/debian-13-standard_13.1-1_amd64.tar.zst\n' > "$STATE/pveam-list-local.txt"
 CASE_ENV=(CT_ID=154 CT_IP=dhcp SYNC_PASS=x)
 CASE_ARGS=(--non-interactive)
 run_outer
@@ -813,7 +885,7 @@ begin "Host-CLI: Download im One-Liner-Pfad"
 reset_state
 CASE_NO_INNER=1
 CASE_VIA_STDIN=1
-CASE_ENV=(CT_ID=163 CT_IP=dhcp SYNC_PASS=x MOCK_INNER_FETCH_FILE="$INNER_SRC" MOCK_CLI_FETCH_FILE="$REPO/secondbrain-cli.sh")
+CASE_ENV=(CT_ID=163 CT_IP=dhcp SYNC_PASS=x MOCK_INNER_FETCH_FILE="$INNER_SRC" MOCK_CTL_FETCH_FILE="$REPO/secondbrain-ctl.sh" MOCK_CLI_FETCH_FILE="$REPO/secondbrain-cli.sh")
 CASE_ARGS=(--non-interactive)
 run_outer
 assert_rc 0 "One-Liner erfolgreich"
@@ -824,14 +896,14 @@ begin "Host-CLI: One-Liner ohne CLI-Download (Warnung, kein Abbruch)"
 reset_state
 CASE_NO_INNER=1
 CASE_VIA_STDIN=1
-CASE_ENV=(CT_ID=164 CT_IP=dhcp SYNC_PASS=x MOCK_INNER_FETCH_FILE="$INNER_SRC")
+CASE_ENV=(CT_ID=164 CT_IP=dhcp SYNC_PASS=x MOCK_INNER_FETCH_FILE="$INNER_SRC" MOCK_CTL_FETCH_FILE="$REPO/secondbrain-ctl.sh")
 CASE_ARGS=(--non-interactive)
 run_outer
 assert_rc 0 "Create trotz CLI-Download-Fehler erfolgreich"
 assert_out_has "Host-CLI secondbrain konnte nicht geladen werden" "Warnung bei CLI-Download-Fehler"
 assert_no_file "$SB/hostbin/secondbrain" "keine Host-CLI installiert"
 
-# --- Host-CLI secondbrain-cli.sh (status/doctor) ---
+# --- Host-CLI secondbrain-cli.sh (status/doctor + Komfortbefehle) ---
 begin "Host-CLI: Auto-Erkennung und Befehle"
 reset_state
 printf '150 running secondbrain\n' > "$STATE/pct-list.txt"
@@ -842,7 +914,8 @@ echo 0 > "$STATE/secondbrain-ctl.rc"
 run_cli() {
   OUT="$(env -i PATH="$BIN" HOME="$SB/root" TMPDIR="$SB/tmp" \
     MOCK_STATE="$STATE" MOCK_SB="$SB" MOCK_NO_CTL_HELPER="${MOCK_NO_CTL_HELPER:-0}" \
-    SECONDBRAIN_LXC_DIR="${CLI_LXC_DIR:-}" \
+    SECONDBRAIN_LXC_DIR="${CLI_LXC_DIR:-}" SECONDBRAIN_JOBS_CFG="${CLI_JOBS_CFG:-}" \
+    ${CLI_ENV[@]+"${CLI_ENV[@]}"} \
     bash "$REPO/secondbrain-cli.sh" "$@" 2>&1)"
   RC=$?
 }
@@ -850,24 +923,81 @@ run_cli() {
 run_cli status
 assert_rc 0 "secondbrain status rc=0"
 assert_out_has "SecondBrain Status (status)" "Ausgabe des Container-Helfers"
-assert_file_has "$STATE/pct-exec.txt" "150 /usr/local/bin/secondbrain-ctl status" "pct exec secondbrain-ctl status (absoluter Pfad)"
+assert_file_has "$STATE/pct-exec.txt" "150 env " "pct exec mit VMID 150 und env"
+assert_file_has "$STATE/pct-exec.txt" "/usr/local/bin/secondbrain-ctl status" "pct exec secondbrain-ctl status (absoluter Pfad)"
+assert_file_has "$STATE/pct-exec.txt" "SB_HOST_STORAGE=Host-Speicher (local-lvm, lvmthin): 83.98% belegt, 25 GiB frei" "Host-Speicher berechnet"
+assert_file_has "$STATE/pct-exec.txt" "SB_HOST_STORAGE_WARN=0" "Host-Speicher-Warnung aus"
 
 : > "$STATE/pct-exec.txt"
 run_cli doctor 150
 assert_rc 0 "secondbrain doctor 150 rc=0"
-assert_file_has "$STATE/pct-exec.txt" "150 /usr/local/bin/secondbrain-ctl doctor" "pct exec secondbrain-ctl doctor (absoluter Pfad)"
+assert_file_has "$STATE/pct-exec.txt" "/usr/local/bin/secondbrain-ctl doctor" "pct exec secondbrain-ctl doctor (absoluter Pfad)"
+assert_file_has "$STATE/pct-exec.txt" "SB_HOST_BACKUP_OK=0" "Backup-Job fehlt gemeldet"
+assert_file_has "$STATE/pct-exec.txt" "Kein Proxmox-Backup-Job fuer Container 150 gefunden" "Backup-Hinweis durchgereicht"
 
 : > "$STATE/pct-exec.txt"
-run_cli status 150
-assert_file_has "$STATE/pct-exec.txt" "150 test -x /usr/local/bin/secondbrain-ctl" "Helfer-Existenz geprueft vor Aufruf"
+run_cli status 150 --json
+assert_rc 0 "secondbrain status 150 --json rc=0"
+assert_file_has "$STATE/pct-exec.txt" "/usr/local/bin/secondbrain-ctl status --json" "json-Flag durchgereicht"
 
 run_cli --help
 assert_rc 0 "secondbrain --help rc=0"
 assert_out_has "secondbrain status [VMID]" "Hilfe nennt status"
 assert_out_has "secondbrain doctor [VMID]" "Hilfe nennt doctor"
+assert_out_has "secondbrain device add" "Hilfe nennt device add"
+assert_out_has "secondbrain backup" "Hilfe nennt backup"
+assert_out_has "secondbrain update" "Hilfe nennt update"
 run_cli --version
 assert_rc 0 "secondbrain --version rc=0"
-assert_out_has "Host-CLI v1.0.0" "Version ausgegeben"
+assert_out_has "Host-CLI v2.0.0" "Version ausgegeben"
+
+begin "Host-CLI: Host-Speicher-Warnung und Backup-Job"
+reset_state
+printf '150 running secondbrain\n' > "$STATE/pct-list.txt"
+printf 'SecondBrain\n' > "$STATE/pct-desc-150.txt"
+cat > "$STATE/pvesm-status.txt" <<'EOF'
+Name                    Type     Status     Total (KiB)      Used (KiB) Available (KiB)        %
+local                    dir     active        71126168        43556288        23911128   61.24%
+local-lvm            lvmthin     active       165195776       162100000         3145728   98.10%
+EOF
+run_cli status 150
+assert_rc 0 "status mit vollem Thin-Pool rc=0"
+assert_file_has "$STATE/pct-exec.txt" "SB_HOST_STORAGE_WARN=1" "Speicher-Warnung gesetzt"
+assert_file_has "$STATE/pct-exec.txt" "Host-Speicher (local-lvm, lvmthin): 98.10% belegt, 3 GiB frei - Thin-Pool fast voll" "Warnung mit Details"
+
+cat > "$STATE/jobs.cfg" <<'EOF'
+vzdump: backup-1
+	all 0
+	vmid 100,150
+	enabled 1
+
+vzdump: backup-2
+	vmid 200
+EOF
+: > "$STATE/pct-exec.txt"
+CLI_JOBS_CFG="$STATE/jobs.cfg" run_cli doctor 150
+assert_rc 0 "doctor mit Backup-Job rc=0"
+assert_file_has "$STATE/pct-exec.txt" "SB_HOST_BACKUP_OK=1" "Backup-Job erkannt"
+assert_file_has "$STATE/pct-exec.txt" "Proxmox-Backup-Job deckt Container 150 ab" "Backup-Job Meldung"
+
+cat > "$STATE/jobs.cfg" <<'EOF'
+vzdump: backup-all
+	all 1
+	enabled 1
+EOF
+: > "$STATE/pct-exec.txt"
+CLI_JOBS_CFG="$STATE/jobs.cfg" run_cli doctor 150
+assert_file_has "$STATE/pct-exec.txt" "SB_HOST_BACKUP_OK=1" "Backup-Job all=1 erkannt"
+
+cat > "$STATE/jobs.cfg" <<'EOF'
+vzdump: backup-disabled
+	all 0
+	vmid 150
+	enabled 0
+EOF
+: > "$STATE/pct-exec.txt"
+CLI_JOBS_CFG="$STATE/jobs.cfg" run_cli doctor 150
+assert_file_has "$STATE/pct-exec.txt" "SB_HOST_BACKUP_OK=0" "deaktivierter Backup-Job zaehlt nicht"
 
 begin "Host-CLI: Fehlerfaelle (Auswahl, gestoppt, Helfer fehlt, Exit-Code)"
 reset_state
@@ -887,7 +1017,8 @@ assert_out_has "VMID 150" "Kandidat 150 gelistet"
 assert_out_has "VMID 151" "Kandidat 151 gelistet"
 run_cli status 151
 assert_rc 0 "explizite VMID bei Mehrdeutigkeit"
-assert_file_has "$STATE/pct-exec.txt" "151 /usr/local/bin/secondbrain-ctl status" "VMID 151 verwendet"
+assert_file_has "$STATE/pct-exec.txt" "151 env " "VMID 151 verwendet"
+assert_file_has "$STATE/pct-exec.txt" "/usr/local/bin/secondbrain-ctl status" "VMID 151 ctl-Aufruf"
 
 reset_state
 printf '150 stopped secondbrain\n' > "$STATE/pct-list.txt"
@@ -896,6 +1027,11 @@ run_cli status
 assert_rc 1 "gestoppter Container -> rc=1"
 assert_out_has "Container 150 laeuft nicht" "Meldung laeuft nicht"
 assert_out_has "pct start 150" "Hinweis pct start"
+
+reset_state
+run_cli status 999
+assert_rc 1 "nicht existierender Container -> rc=1"
+assert_out_has "Container 999 existiert nicht" "Meldung existiert nicht"
 
 reset_state
 printf '150 running secondbrain\n' > "$STATE/pct-list.txt"
@@ -910,7 +1046,7 @@ printf '150 running secondbrain\n' > "$STATE/pct-list.txt"
 printf 'SecondBrain\n' > "$STATE/pct-desc-150.txt"
 MOCK_NO_CTL_HELPER=1 run_cli status
 assert_rc 1 "fehlender Helfer -> rc=1"
-assert_out_has "secondbrain-ctl fehlt" "Meldung Helfer fehlt"
+assert_out_has "Helfer secondbrain-ctl fehlt" "Meldung Helfer fehlt"
 assert_out_has "--update 150" "Hinweis --update"
 
 reset_state
@@ -930,15 +1066,131 @@ assert_out_has "VMID muss numerisch sein" "Meldung VMID numerisch"
 begin "Host-CLI: schnelle Auto-Erkennung ueber /etc/pve/lxc"
 reset_state
 mkdir -p "$STATE/pve-lxc"
-printf '#SecondBrain (LLM-Wiki nach Karpathy)%%3A Syncthing + Obsidian-Vaults (work/private)\nhostname: secondbrain\n' > "$STATE/pve-lxc/123.conf"
-printf '#irgendwas\nhostname: other\n' > "$STATE/pve-lxc/124.conf"
+printf '#SecondBrain (LLM-Wiki nach Karpathy)%%3A Syncthing + Obsidian-Vaults (work/private)\nhostname: secondbrain\nrootfs: local-lvm:vm-123-disk-0,size=16G\n' > "$STATE/pve-lxc/123.conf"
+printf '#irgendwas\nhostname: other\nrootfs: local:vm-124-disk-0,size=8G\n' > "$STATE/pve-lxc/124.conf"
 printf '123 running secondbrain\n' > "$STATE/pct-list.txt"
 printf 'SecondBrain Status (status)\n[ OK ] Schnell\n' > "$STATE/secondbrain-ctl.out"
 echo 0 > "$STATE/secondbrain-ctl.rc"
 CLI_LXC_DIR="$STATE/pve-lxc" run_cli status
 assert_rc 0 "Auto-Erkennung ueber conf-Dateien rc=0"
-assert_file_has "$STATE/pct-exec.txt" "123 /usr/local/bin/secondbrain-ctl status" "VMID 123 aus conf erkannt"
+assert_file_has "$STATE/pct-exec.txt" "123 env " "VMID 123 aus conf erkannt"
+assert_file_has "$STATE/pct-exec.txt" "/usr/local/bin/secondbrain-ctl status" "ctl-Aufruf VMID 123"
 assert_file_lacks "$STATE/pct-calls.txt" "pct config" "kein pct config pro Container"
+
+begin "Host-CLI: info/pair/pending/rescan/passwd"
+reset_state
+printf '150 running secondbrain\n' > "$STATE/pct-list.txt"
+printf 'SecondBrain\n' > "$STATE/pct-desc-150.txt"
+run_cli info 150
+assert_rc 0 "info rc=0"
+assert_file_has "$STATE/pct-exec.txt" "/usr/local/bin/secondbrain-ctl info" "info durchgereicht"
+run_cli pair 150
+assert_rc 0 "pair rc=0"
+assert_file_has "$STATE/pct-exec.txt" "/usr/local/bin/secondbrain-ctl pair" "pair durchgereicht"
+run_cli pending 150
+assert_rc 0 "pending rc=0"
+assert_file_has "$STATE/pct-exec.txt" "/usr/local/bin/secondbrain-ctl pending" "pending durchgereicht"
+run_cli rescan 150
+assert_rc 0 "rescan rc=0"
+assert_file_has "$STATE/pct-exec.txt" "/usr/local/bin/secondbrain-ctl rescan" "rescan durchgereicht"
+: > "$STATE/pct-exec.txt"
+run_cli passwd 150 --password 'NeuPass123!'
+assert_rc 0 "passwd rc=0"
+assert_file_has "$STATE/pct-exec.txt" "SB_NEW_PASS=NeuPass123!" "Passwort per env"
+assert_file_has "$STATE/pct-exec.txt" "/usr/local/bin/secondbrain-ctl passwd" "passwd durchgereicht"
+if grep -q 'secondbrain-ctl passwd.*NeuPass123' "$STATE/pct-exec.txt"; then
+  fail "Passwort steht in der Kommandozeile"
+else
+  pass "Passwort nicht in Kommandozeilen-Args"
+fi
+
+begin "Host-CLI: device-Befehle"
+reset_state
+printf '150 running secondbrain\n' > "$STATE/pct-list.txt"
+printf 'SecondBrain\n' > "$STATE/pct-desc-150.txt"
+DEV_ID="AAAAAAA-BBBBBBB-CCCCCCC-DDDDDDD-EEEEEEE-FFFFFFF-GGGGGGG-HHHHHHH"
+: > "$STATE/pct-exec.txt"
+run_cli device add "$DEV_ID" --name "Mein Laptop" --vault work --vmid 150
+assert_rc 0 "device add rc=0"
+assert_file_has "$STATE/pct-exec.txt" "device add $DEV_ID --name Mein Laptop --vault work" "device add durchgereicht"
+: > "$STATE/pct-exec.txt"
+run_cli device add aaaaaaa-bbbbbbb-ccccccc-ddddddd-eeeeeee-fffffff-ggggggg-hhhhhhh --name Handy --vault private --vmid 150
+assert_file_has "$STATE/pct-exec.txt" "device add $DEV_ID --name Handy --vault private" "Device-ID normalisiert"
+run_cli device list 150
+assert_rc 0 "device list rc=0"
+assert_file_has "$STATE/pct-exec.txt" "/usr/local/bin/secondbrain-ctl device list" "device list durchgereicht"
+run_cli device approve "$DEV_ID" --name Handy --vault both --vmid 150
+assert_rc 0 "device approve rc=0"
+assert_file_has "$STATE/pct-exec.txt" "device approve $DEV_ID --name Handy --vault both" "device approve durchgereicht"
+run_cli device remove "$DEV_ID" --vmid 150
+assert_rc 0 "device remove rc=0"
+assert_file_has "$STATE/pct-exec.txt" "device remove $DEV_ID" "device remove durchgereicht"
+run_cli device add "kaputt" --vault work --vmid 150
+assert_rc 2 "ungueltige Device-ID -> rc=2"
+assert_out_has "Ungueltige Device-ID" "Meldung Device-ID"
+run_cli device add "$DEV_ID" --vmid 150
+assert_rc 2 "fehlendes --vault -> rc=2"
+assert_out_has "Bitte --vault" "Meldung Vault-Pflicht"
+run_cli device add "$DEV_ID" --vault geheim --vmid 150
+assert_rc 2 "ungueltiger Vault -> rc=2"
+assert_out_has "Ungueltiger Vault" "Meldung Vault ungueltig"
+run_cli device remove kaputt --vmid 150
+assert_rc 2 "remove ungueltige ID -> rc=2"
+run_cli device bogus
+assert_rc 2 "device bogus -> rc=2"
+
+begin "Host-CLI: agent/tls/backup"
+reset_state
+printf '150 running secondbrain\n' > "$STATE/pct-list.txt"
+printf 'SecondBrain\n' > "$STATE/pct-desc-150.txt"
+run_cli agent status 150
+assert_rc 0 "agent status rc=0"
+assert_file_has "$STATE/pct-exec.txt" "/usr/local/bin/secondbrain-ctl agent status" "agent status durchgereicht"
+run_cli agent enable 150
+assert_rc 0 "agent enable rc=0"
+assert_file_has "$STATE/pct-exec.txt" "/usr/local/bin/secondbrain-ctl agent enable" "agent enable durchgereicht"
+run_cli agent disable 150
+assert_rc 0 "agent disable rc=0"
+assert_file_has "$STATE/pct-exec.txt" "/usr/local/bin/secondbrain-ctl agent disable" "agent disable durchgereicht"
+run_cli tls status 150
+assert_rc 0 "tls status rc=0"
+assert_file_has "$STATE/pct-exec.txt" "/usr/local/bin/secondbrain-ctl tls status" "tls status durchgereicht"
+run_cli tls on 150
+assert_rc 0 "tls on rc=0"
+assert_file_has "$STATE/pct-exec.txt" "/usr/local/bin/secondbrain-ctl tls on" "tls on durchgereicht"
+run_cli tls off 150
+assert_rc 0 "tls off rc=0"
+assert_file_has "$STATE/pct-exec.txt" "/usr/local/bin/secondbrain-ctl tls off" "tls off durchgereicht"
+
+run_cli backup 150 --storage local
+assert_rc 0 "backup rc=0"
+assert_file_has "$STATE/vzdump-calls.txt" "150 --mode snapshot --compress zstd --storage local" "vzdump-Argumente"
+assert_out_has "Backup abgeschlossen" "backup Erfolgsmeldung"
+CLI_ENV=(MOCK_VZDUMP_FAIL=1)
+run_cli backup 150
+assert_rc_nonzero "backup Fehler -> rc!=0"
+assert_out_has "vzdump fehlgeschlagen" "backup Fehlermeldung"
+CLI_ENV=()
+
+begin "Host-CLI: update startet Installer-Update"
+reset_state
+printf '150 running secondbrain\n' > "$STATE/pct-list.txt"
+mkdir -p "$SB/cli-hostbin"
+CLI_ENV=(SECONDBRAIN_HOST_BIN_DIR="$SB/cli-hostbin" SECONDBRAIN_LOG_DIR="$STATE/logs" \
+  MOCK_INSTALLER_FETCH_FILE="$OUTER" MOCK_INNER_FETCH_FILE="$INNER_SRC" \
+  MOCK_CTL_FETCH_FILE="$REPO/secondbrain-ctl.sh" MOCK_CLI_FETCH_FILE="$REPO/secondbrain-cli.sh")
+run_cli update 150
+assert_rc 0 "secondbrain update rc=0"
+assert_out_has "Starte Installer-Update fuer Container 150" "update Info"
+assert_file_has "$STATE/pct-exec.txt" "INNER_UPDATE=1" "Update-Modus ausgefuehrt"
+assert_file_has "$STATE/pct-exec.txt" "INNER_CTID=150" "CTID 150 aktualisiert"
+assert_file_has "$STATE/pct-exec.txt" "INNER_VERSION=3.2.0" "Version uebergeben"
+assert_file_has "$STATE/pct-push.txt" "/usr/local/bin/secondbrain-ctl" "ctl gepusht"
+assert_file_exists "$SB/cli-hostbin/secondbrain" "Host-CLI durch Installer aktualisiert"
+assert_out_has "Update abgeschlossen: Container 150" "Update-Abschluss"
+CLI_ENV=()
+run_cli update
+assert_rc 1 "update ohne Container -> rc=1"
 
 # --- Validierung / Fehleingaben ---
 expect_fail "VMID nicht numerisch" "Container-ID darf nur Ziffern" CT_ID=abc CT_IP=dhcp SYNC_PASS=x
@@ -1031,6 +1283,8 @@ assert_file_has "$STATE/pct-exec.txt" "INNER_UPDATE=1" "inner mit INNER_UPDATE=1
 assert_file_has "$STATE/pct-exec.txt" "INNER_CTID=105" "inner mit INNER_CTID=105"
 assert_file_has "$STATE/pct-exec.txt" "INNER_TIMEZONE=Europe/Berlin" "Update: INNER_TIMEZONE uebergeben"
 assert_file_exists "$SB/hostbin/secondbrain" "Host-CLI bei Update installiert"
+assert_file_has "$STATE/pct-exec.txt" "INNER_VERSION=3.2.0" "Update: INNER_VERSION uebergeben"
+assert_file_has "$STATE/pct-push.txt" "/usr/local/bin/secondbrain-ctl" "Update: ctl gepusht"
 assert_file_has "$STATE/pct-exec.txt" "cat /root/DEVICE-SETUP.md" "DEVICE-SETUP angezeigt"
 assert_out_has "Update abgeschlossen: Container 105" "Abschlussmeldung Update"
 assert_out_has "User: admin" "bestehender Web-UI-User uebernommen"
@@ -1086,11 +1340,21 @@ begin "Inner-Download: One-Liner laedt setup-inner.sh per curl"
 reset_state
 CASE_NO_INNER=1
 CASE_VIA_STDIN=1
-CASE_ENV=(CT_ID=150 CT_IP=dhcp SYNC_PASS=x MOCK_INNER_FETCH_FILE="$INNER_SRC")
+CASE_ENV=(CT_ID=150 CT_IP=dhcp SYNC_PASS=x MOCK_INNER_FETCH_FILE="$INNER_SRC" MOCK_CTL_FETCH_FILE="$REPO/secondbrain-ctl.sh")
 CASE_ARGS=(--non-interactive)
 run_outer
 assert_rc 0 "Create ueber Download-Pfad"
 assert_file_has "$STATE/pushed-inner.sh" "SecondBrain - Einrichtung im LXC-Container" "heruntergeladenes inner gepusht"
+
+begin "Inner-Download: One-Liner ohne secondbrain-ctl.sh -> Fehler"
+reset_state
+CASE_NO_INNER=1
+CASE_VIA_STDIN=1
+CASE_ENV=(CT_ID=150 CT_IP=dhcp SYNC_PASS=x MOCK_INNER_FETCH_FILE="$INNER_SRC")
+CASE_ARGS=(--non-interactive)
+run_outer
+assert_rc_nonzero "fehlende ctl -> rc!=0"
+assert_out_has "secondbrain-ctl.sh konnte nicht" "Fehlermeldung ctl-Download"
 
 begin "Inner-Autodetection: Geschwisterdatei setup-inner.sh"
 reset_state

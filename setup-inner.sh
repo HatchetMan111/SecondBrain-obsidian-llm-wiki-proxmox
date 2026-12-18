@@ -19,6 +19,7 @@ GUI_PORT="8384"
 INNER_UPDATE="${INNER_UPDATE:-0}"
 INNER_CTID="${INNER_CTID:-<CTID>}"
 INNER_TIMEZONE="${INNER_TIMEZONE:-}"
+INNER_VERSION="${INNER_VERSION:-unbekannt}"
 
 PHASE="Start"
 on_err() {
@@ -65,7 +66,7 @@ done
 [ "$apt_ok" = "1" ] || die "apt-get update ist nach 10 Versuchen fehlgeschlagen (Netzwerk/DNS pruefen)."
 
 if ! apt-get install -y --no-install-recommends \
-    curl git jq syncthing cron ca-certificates >/tmp/apt-install.log 2>&1; then
+    curl git jq syncthing cron logrotate ca-certificates >/tmp/apt-install.log 2>&1; then
   tail -n 30 /tmp/apt-install.log || true
   die "Paketinstallation fehlgeschlagen (apt-get install)."
 fi
@@ -659,235 +660,35 @@ cat > /etc/cron.d/secondbrain-maintain <<'EOF'
 EOF
 chmod 644 /etc/cron.d/vault-git /etc/cron.d/secondbrain-maintain
 
-# Status-/Diagnose-Helfer im Container (Aufruf ueber Host-CLI 'secondbrain')
-cat > /usr/local/bin/secondbrain-ctl <<'CTLEOF'
-#!/usr/bin/env bash
-# SecondBrain Container-Helfer (Status/Doctor)
-set -u
-
-MODE="${1:-status}"
-DETAIL=0
-case "$MODE" in
-  status) DETAIL=0 ;;
-  doctor) DETAIL=1 ;;
-  -h|--help|help)
-    cat <<'EOF'
-SecondBrain Container-Helfer
-
-Aufruf:
-  secondbrain-ctl status    Kompakter Gesundheitscheck
-  secondbrain-ctl doctor    Ausfuehrlicher Check mit Details
-
-Exit-Code: 0 = alles OK, 1 = mindestens ein FAIL
-EOF
-    exit 0
-    ;;
-  *)
-    printf 'Unbekannter Befehl: %s (status|doctor)\n' "$MODE" >&2
-    exit 2
-    ;;
-esac
-[ $# -le 1 ] || { printf 'Zu viele Argumente.\n' >&2; exit 2; }
-
-FAILS=0
-WARNS=0
-ok()     { printf '[ OK ] %s\n' "$*"; }
-warn()   { WARNS=$((WARNS + 1)); printf '[WARN] %s\n' "$*"; }
-fail()   { FAILS=$((FAILS + 1)); printf '[FAIL] %s\n' "$*"; }
-detail() { [ "$DETAIL" = "1" ] && printf '       %s\n' "$*"; return 0; }
-
-CT_SYNC_USER="syncthing"
-CT_SYNC_HOME="/home/syncthing"
-VAULT_BASE="/srv/vaults"
-GUI_PORT="8384"
-
-SYNC_GUI_USER="syncthing"
-SYNC_GUI_PASS=""
-if [ -f /root/setup.env ]; then
-  # shellcheck disable=SC1091
-  . /root/setup.env
-fi
-SYNC_GUI_USER="${SYNC_GUI_USER:-syncthing}"
-SYNC_GUI_PASS="${SYNC_GUI_PASS:-}"
-
-CONFIG_XML=""
-paths_out="$(runuser -u "$CT_SYNC_USER" -- env HOME="$CT_SYNC_HOME" syncthing serve --paths 2>/dev/null || true)"
-CONFIG_XML="$(printf '%s\n' "$paths_out" | awk '/Configuration file:/{getline; gsub(/^[ \t]+/, ""); print; exit}')"
-if [ -z "$CONFIG_XML" ] || [ ! -f "$CONFIG_XML" ]; then
-  for cand in "$CT_SYNC_HOME/.local/state/syncthing/config.xml" "$CT_SYNC_HOME/.config/syncthing/config.xml"; do
-    if [ -f "$cand" ]; then
-      CONFIG_XML="$cand"
-      break
-    fi
-  done
-fi
-API_KEY=""
-if [ -n "$CONFIG_XML" ] && [ -f "$CONFIG_XML" ]; then
-  API_KEY="$(sed -n 's|.*<apikey>\(.*\)</apikey>.*|\1|p' "$CONFIG_XML" | head -n1)"
+# Status-/Diagnose-Helfer wurde vom Host-Installer nach /usr/local/bin/secondbrain-ctl gepusht.
+if [ -f /usr/local/bin/secondbrain-ctl ]; then
+  chmod 755 /usr/local/bin/secondbrain-ctl
+  if ! bash -n /usr/local/bin/secondbrain-ctl 2>/dev/null; then
+    log "WARNUNG: secondbrain-ctl hat einen Syntaxfehler - bitte Installer mit --update erneut ausfuehren."
+  fi
+else
+  log "WARNUNG: /usr/local/bin/secondbrain-ctl fehlt (Host-Installer pusht sie mit)."
 fi
 
-api_get() {
-  [ -n "$API_KEY" ] || return 1
-  curl -fsS --max-time 5 -H "X-API-Key: $API_KEY" "http://127.0.0.1:${GUI_PORT}$1" 2>/dev/null
+# Logrotation fuer die SecondBrain-Logs
+mkdir -p /etc/logrotate.d
+cat > /etc/logrotate.d/secondbrain <<'EOF'
+/var/log/secondbrain-*.log {
+    weekly
+    rotate 8
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
 }
+EOF
+chmod 644 /etc/logrotate.d/secondbrain
 
-TZ_SHOW="$(timedatectl show -p Timezone --value 2>/dev/null | tr -d '[:space:]' || true)"
-if [ -z "$TZ_SHOW" ] && [ -r /etc/timezone ]; then
-  TZ_SHOW="$(tr -d '[:space:]' < /etc/timezone 2>/dev/null || true)"
-fi
-[ -n "$TZ_SHOW" ] || TZ_SHOW="unbekannt"
-HOST_NAME="$(hostname 2>/dev/null || echo secondbrain)"
-IP_SHOW="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
-
-printf 'SecondBrain Status (%s)\n' "$MODE"
-printf 'Host:        %s\n' "$HOST_NAME"
-printf 'Web-UI:      http://%s:%s (User: %s)\n' "${IP_SHOW:-<IP>}" "$GUI_PORT" "$SYNC_GUI_USER"
-printf 'Zeitzone:    %s   Datum: %s\n' "$TZ_SHOW" "$(date '+%Y-%m-%d %H:%M:%S %Z')"
-echo
-
-# --- Dienste ---
-if systemctl is-active --quiet syncthing@syncthing.service; then
-  ok "Dienst syncthing@syncthing.service laeuft"
-else
-  fail "Dienst syncthing@syncthing.service ist NICHT aktiv (systemctl status syncthing@syncthing.service)"
-fi
-if systemctl is-enabled --quiet syncthing@syncthing.service 2>/dev/null; then
-  detail "Dienst syncthing@syncthing.service ist fuer Autostart aktiviert"
-else
-  warn "Dienst syncthing@syncthing.service ist nicht fuer Autostart aktiviert (systemctl enable syncthing@syncthing.service)"
-fi
-if systemctl is-active --quiet cron; then
-  ok "Dienst cron laeuft (Auto-Commit/Inbox)"
-else
-  fail "Dienst cron ist NICHT aktiv (systemctl status cron)"
-fi
-
-# --- API / Version / Device-ID ---
-if [ -z "$API_KEY" ]; then
-  fail "API-Key nicht in $CONFIG_XML gefunden"
-else
-  api_ver="$(api_get /rest/system/version | jq -r '.version // empty' 2>/dev/null || true)"
-  if [ -n "$api_ver" ]; then
-    ok "Syncthing-API erreichbar (Version $api_ver)"
-  else
-    fail "Syncthing-API nicht erreichbar (http://127.0.0.1:${GUI_PORT})"
-  fi
-  dev_id="$(api_get /rest/system/status | jq -r '.myID // empty' 2>/dev/null || true)"
-  if [ -n "$dev_id" ]; then
-    ok "Device-ID: $dev_id"
-  else
-    warn "Device-ID nicht ermittelbar (API)"
-  fi
-fi
-
-# --- Web-UI-Login ---
-http_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -u "${SYNC_GUI_USER}:${SYNC_GUI_PASS}" "http://127.0.0.1:${GUI_PORT}/" 2>/dev/null || true)"
-case "$http_code" in
-  200|302|303) ok "Web-UI-Login funktioniert (User: $SYNC_GUI_USER)" ;;
-  *) fail "Web-UI-Login fehlgeschlagen (HTTP ${http_code:-keine Antwort})" ;;
-esac
-
-# --- Syncthing-Folder ---
-folders_json="$(api_get /rest/config/folders || true)"
-if [ -n "$folders_json" ] && printf '%s' "$folders_json" | jq -e 'type == "array"' >/dev/null 2>&1; then
-  folder_count="$(printf '%s' "$folders_json" | jq 'length' 2>/dev/null || echo 0)"
-  if [ "${folder_count:-0}" -ge 2 ]; then
-    ok "Syncthing-Folder konfiguriert: $folder_count"
-  else
-    warn "Nur ${folder_count:-0} Syncthing-Folder konfiguriert (erwartet: 2)"
-  fi
-  while IFS=$'\t' read -r fid label path; do
-    [ -n "$fid" ] || continue
-    db="$(api_get "/rest/db/status?folder=$fid" || true)"
-    state="$(printf '%s' "$db" | jq -r '.state // "unknown"' 2>/dev/null || echo unknown)"
-    errs="$(printf '%s' "$db" | jq -r '.errors // 0' 2>/dev/null || echo 0)"
-    detail "Folder '$label': Pfad $path"
-    if [ "${errs:-0}" != "0" ]; then
-      fail "Folder '$label' ($fid): Fehler=$errs, Status=$state"
-    elif [ "$state" = "idle" ]; then
-      ok "Folder '$label' ($fid): $state, Fehler 0"
-    elif [ "$state" = "scanning" ] || [ "$state" = "syncing" ] || [ "$state" = "sync-preparing" ]; then
-      ok "Folder '$label' ($fid): $state (laeuft)"
-    else
-      warn "Folder '$label' ($fid): Status=$state, Fehler=${errs:-0}"
-    fi
-    if [ ! -d "$path" ]; then
-      fail "Vault-Verzeichnis fehlt: $path"
-    fi
-  done < <(printf '%s' "$folders_json" | jq -r '.[] | [.id, (.label // .id), .path] | @tsv' 2>/dev/null)
-else
-  fail "Syncthing-Folder nicht abfragbar (API)"
-fi
-
-# --- Automation (Cron + Skripte) ---
-auto_missing=0
-for f in /etc/cron.d/vault-git /etc/cron.d/secondbrain-maintain /usr/local/bin/vault-git-commit /usr/local/bin/track-pending.sh; do
-  if [ -e "$f" ]; then
-    detail "vorhanden: $f"
-  else
-    auto_missing=$((auto_missing + 1))
-    fail "Datei fehlt: $f (Installer mit --update ausfuehren)"
-  fi
-done
-if [ "$auto_missing" -eq 0 ]; then
-  ok "Automation vollstaendig (Cron, Git-Auto-Commit, Pending-Inbox)"
-fi
-
-# --- Speicher ---
-if [ -d "$VAULT_BASE" ]; then
-  use_pct="$(df -Pk "$VAULT_BASE" 2>/dev/null | awk 'NR==2 {gsub(/%/,"",$5); print $5}' || true)"
-  avail_mb="$(df -Pm "$VAULT_BASE" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
-  if [[ "$use_pct" =~ ^[0-9]+$ ]]; then
-    if [ "$use_pct" -ge 90 ]; then
-      warn "Speicher fast voll: ${use_pct}% belegt (${avail_mb:-?} MB frei)"
-    else
-      ok "Speicher: ${use_pct}% belegt (${avail_mb:-?} MB frei)"
-    fi
-  else
-    warn "Speicherbelegung nicht ermittelbar"
-  fi
-fi
-
-# --- Vaults / Git / Pending ---
-for v in work private; do
-  d="$VAULT_BASE/$v"
-  if [ ! -d "$d" ]; then
-    fail "Vault fehlt: $d"
-    continue
-  fi
-  if [ "$DETAIL" = "1" ]; then
-    v_size="$(du -sh "$d" 2>/dev/null | awk '{print $1}' || true)"
-    detail "Vault $v: Groesse ${v_size:-?}"
-  fi
-  if [ -d "$d/.git" ]; then
-    last="$(runuser -u "$CT_SYNC_USER" -- env HOME="$CT_SYNC_HOME" git -C "$d" log -1 --format='%h %ad' --date=format:'%Y-%m-%d %H:%M' 2>/dev/null || true)"
-    changed="$(runuser -u "$CT_SYNC_USER" -- env HOME="$CT_SYNC_HOME" git -C "$d" status --porcelain 2>/dev/null | wc -l | tr -d ' ' || true)"
-    if [ -n "$last" ]; then
-      ok "Vault $v: letzter Commit $last"
-      detail "Vault $v: ${changed:-0} uncommittete Aenderungen (Auto-Commit alle 2h)"
-    else
-      warn "Vault $v: Git-Repo ohne Commit/History"
-    fi
-  else
-    warn "Vault $v: kein Git-Repo (git init fehlt)"
-  fi
-  if [ -f "$d/pending.md" ]; then
-    open_count="$(grep -c '^- \[ \]' "$d/pending.md" 2>/dev/null || true)"
-    detail "Vault $v: ${open_count:-0} offene Quellen in pending.md"
-  else
-    detail "Vault $v: pending.md fehlt (wird von track-pending.sh angelegt)"
-  fi
-done
-
-echo
-if [ "$FAILS" -gt 0 ]; then
-  printf 'Ergebnis: %d FAIL, %d WARN\n' "$FAILS" "$WARNS"
-  exit 1
-fi
-printf 'Ergebnis: alles OK (%d WARN)\n' "$WARNS"
-exit 0
-CTLEOF
-chmod 755 /usr/local/bin/secondbrain-ctl
+# Installationsversion fuer Status/Doctor ablegen
+mkdir -p /etc/secondbrain
+printf '%s\n' "$INNER_VERSION" > /etc/secondbrain/version
+chmod 644 /etc/secondbrain/version
 
 chown -R "$CT_SYNC_USER":"$CT_SYNC_USER" "$VAULT_BASE"
 
@@ -912,6 +713,7 @@ fi
   printf -- '- Syncthing-Web-UI: `http://%s:8384`  (User: `%s`)\n' "$IP_ADDR" "$SYNC_GUI_USER"
   printf -- '- Server-Device-ID: `%s`\n' "$DEVICE_ID"
   printf -- '- Zeitzone:         `%s`\n' "$TZ_SHOW"
+  printf -- '- Installer-Version: `%s`\n' "$INNER_VERSION"
   printf -- '- Syncthing-Folders (Server):\n'
   while IFS=: read -r label fid; do
     [ -n "$label" ] || continue
@@ -937,6 +739,24 @@ Skripte, Cronjobs, Rechte und fehlende Schema-Dateien aktualisieren
 Alternativ denselben Installer erneut starten und das Update-Angebot
 bestaetigen. Das Installationslog liegt auf dem Host unter
 /root/secondbrain-setup-@CTID@.log.
+
+## Host-Befehle (auf dem Proxmox-Host, als root)
+
+    secondbrain status @CTID@          # Gesundheitscheck (inkl. Host-Speicher)
+    secondbrain doctor @CTID@          # ausfuehrlich + Backup-Job-Pruefung
+    secondbrain info @CTID@            # Zugangsdaten, Device-ID, Folder, Version
+    secondbrain pair @CTID@            # Pairing-Anleitung + Sync-Adresse
+    secondbrain device list @CTID@     # Geraete + ausstehende Anfragen
+    secondbrain device add <ID> --name "Laptop" --vault work
+    secondbrain device approve <ID> --name "Handy" --vault private
+    secondbrain device remove <ID>
+    secondbrain passwd @CTID@          # neues Web-UI-Passwort (sonst generiert)
+    secondbrain pending @CTID@         # Pending-Inbox sofort aktualisieren
+    secondbrain rescan @CTID@          # Syncthing-Rescan anstossen
+    secondbrain agent status @CTID@    # autonome Wartung (enable|disable)
+    secondbrain tls on @CTID@          # HTTPS (selbstsigniert) fuer Web-UI
+    secondbrain backup @CTID@          # vzdump-Snapshot (zstd)
+    secondbrain update @CTID@          # Installer-Update ausfuehren
 
 ## Wie dein Vault auf deine Geraete kommt
 
@@ -1031,9 +851,11 @@ Der Kreislauf: CAPTURE -> INBOX -> INGEST -> PFLEGE
    Sessions einen Digest anlegen lassen.
 5. AUTONOM (optional): Soll der Server selbst taeglich um 03:15 Lint+Digest
    fahren (ohne dass du startest), installiere deinen Agenten ZUSAETZLICH
-   im Container (z.B. `curl -fsSL https://opencode.ai/install | bash`) und:
-     touch /etc/secondbrain/autonomous
-   Log: /var/log/secondbrain-maintain.log
+   im Container (z.B. `curl -fsSL https://opencode.ai/install | bash`) und
+   aktiviere die Wartung auf dem Host:
+     secondbrain agent enable @CTID@
+   (alternativ im Container: `touch /etc/secondbrain/autonomous`)
+   Status: `secondbrain agent status @CTID@` - Log: /var/log/secondbrain-maintain.log
 
 ## 7) Backups
 
@@ -1044,10 +866,12 @@ Mehrere Schichten aktiv:
    unter Ordner -> "Versionierung" wiederherstellbar.
 2. Git-Auto-Commit alle 2h je Vault (Cron: /etc/cron.d/vault-git).
    History ansehen: `git -C /srv/vaults/work log --oneline`.
-3. Proxmox-Backup des Containers (ZFS-Snapshots) - auf dem HOST anlegen:
-   `vzdump @CTID@ --mode snapshot --compress zstd`
+3. Proxmox-Backup des Containers (Snapshots) - auf dem HOST:
+   `secondbrain backup @CTID@` (vzdump --mode snapshot --compress zstd,
+   optional `--storage <storage>`)
    oder besser: Backup-Job in der Proxmox-GUI unter
    "Datacenter -> Backups" einrichten (Mode: snapshot, zstd).
+   `secondbrain doctor @CTID@` prueft, ob ein Backup-Job den Container erfasst.
 EOF
 } > /root/DEVICE-SETUP.md
 

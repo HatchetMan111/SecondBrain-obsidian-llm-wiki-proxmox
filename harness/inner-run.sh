@@ -320,7 +320,9 @@ while (( i < ${#args[@]} )); do
   esac
 done
 path="${url#http://127.0.0.1:8384}"
+path="${path#https://127.0.0.1:8384}"
 path="${path#http://10.0.0.150:8384}"
+path="${path#https://10.0.0.150:8384}"
 
 code=200
 body=""
@@ -382,6 +384,11 @@ else
           cp "$df" "$ST/gui-put.json"
           plain="$(jq -r '.password' "$df")"
           jq --arg h "\$2a\$10\$$(printf '%s' "$plain" | base64 -w0)" '.password = $h' "$df" > "$ST/gui.json"
+          cfg="$(find "$MK/sb/home/syncthing" -name config.xml 2>/dev/null | head -n1 || true)"
+          if [[ -n "$cfg" && -f "$cfg" ]]; then
+            tlsval="$(jq -r '.tls // "false"' "$ST/gui.json")"
+            sed -i -E "s/(<gui[^>]*tls=\")[a-z]+/\1${tlsval}/" "$cfg"
+          fi
           if [[ "${MOCK_GUI_PUT_EMPTY:-0}" == "1" ]]; then
             echo "curl: (52) Empty reply from server" >&2
             exit 52
@@ -389,6 +396,21 @@ else
         else
           code=400
           body="invalid gui json"
+        fi
+        ;;
+      PATCH:/rest/config/gui)
+        df="${datafile#@}"
+        if [[ -f "$df" ]] && jq -e 'type == "object"' "$df" >/dev/null 2>&1; then
+          [[ -f "$ST/gui.json" ]] || echo '{}' > "$ST/gui.json"
+          jq --slurpfile p "$df" '. * $p[0]' "$ST/gui.json" > "$ST/gui.json.tmp" && mv "$ST/gui.json.tmp" "$ST/gui.json"
+          cfg="$(find "$MK/sb/home/syncthing" -name config.xml 2>/dev/null | head -n1 || true)"
+          if [[ -n "$cfg" && -f "$cfg" ]]; then
+            tlsval="$(jq -r '.tls // "false"' "$ST/gui.json")"
+            sed -i -E "s/(<gui[^>]*tls=\")[a-z]+/\1${tlsval}/" "$cfg"
+          fi
+        else
+          code=400
+          body="invalid gui patch"
         fi
         ;;
       GET:/rest/config/folders)
@@ -411,6 +433,68 @@ else
           code=400
           body="invalid folder json"
         fi
+        ;;
+      GET:/rest/config/folders/*)
+        fid="${path#/rest/config/folders/}"
+        if [[ -f "$ST/folders.json" ]] && jq -e --arg id "$fid" 'type == "array" and (map(select(.id == $id)) | length > 0)' "$ST/folders.json" >/dev/null 2>&1; then
+          body="$(jq -c --arg id "$fid" 'map(select(.id == $id))[0]' "$ST/folders.json")"
+        else
+          code=404
+          body="not found"
+        fi
+        ;;
+      PUT:/rest/config/folders/*)
+        fid="${path#/rest/config/folders/}"
+        df="${datafile#@}"
+        if [[ -f "$df" && -f "$ST/folders.json" ]]; then
+          jq --arg id "$fid" --slurpfile new "$df" 'map(if .id == $id then $new[0] else . end)' "$ST/folders.json" > "$ST/folders.json.tmp" && mv "$ST/folders.json.tmp" "$ST/folders.json"
+        else
+          code=404
+          body="not found"
+        fi
+        ;;
+      GET:/rest/config/devices)
+        if [[ -f "$ST/devices.json" ]]; then
+          resp_file="$ST/devices.json"
+        else
+          body='[]'
+        fi
+        ;;
+      POST:/rest/config/devices)
+        df="${datafile#@}"
+        if [[ -f "$df" ]] && jq -e '.deviceID' "$df" >/dev/null 2>&1; then
+          [[ -f "$ST/devices.json" ]] || echo '[]' > "$ST/devices.json"
+          jq --slurpfile new "$df" '. + [$new[0]]' "$ST/devices.json" > "$ST/devices.json.tmp" && mv "$ST/devices.json.tmp" "$ST/devices.json"
+        else
+          code=400
+          body="invalid device json"
+        fi
+        ;;
+      PUT:/rest/config/devices/*)
+        did="${path#/rest/config/devices/}"
+        df="${datafile#@}"
+        if [[ -f "$df" && -f "$ST/devices.json" ]]; then
+          jq --arg id "$did" --slurpfile new "$df" 'map(if .deviceID == $id then $new[0] else . end)' "$ST/devices.json" > "$ST/devices.json.tmp" && mv "$ST/devices.json.tmp" "$ST/devices.json"
+        else
+          code=404
+          body="not found"
+        fi
+        ;;
+      DELETE:/rest/config/devices/*)
+        did="${path#/rest/config/devices/}"
+        if [[ -f "$ST/devices.json" ]]; then
+          jq --arg id "$did" 'map(select(.deviceID != $id))' "$ST/devices.json" > "$ST/devices.json.tmp" && mv "$ST/devices.json.tmp" "$ST/devices.json"
+        fi
+        ;;
+      GET:/rest/cluster/pending/devices)
+        if [[ -f "$ST/pending.json" ]]; then
+          resp_file="$ST/pending.json"
+        else
+          body='{}'
+        fi
+        ;;
+      POST:/rest/db/scan*)
+        body=''
         ;;
       *)
         code=404
@@ -446,7 +530,7 @@ MOCK
 reset_inner() {
   rm -rf "$SB" "$STATE" "$MKROOT/inner-sandbox.sh"
   mkdir -p "$SB/root" "$SB/tmp" "$SB/home/root" "$SB/srv/vaults" \
-    "$SB/etc/systemd/system" "$SB/usr/local/bin" "$SB/etc/cron.d" "$SB/var/log" \
+    "$SB/etc/systemd/system" "$SB/usr/local/bin" "$SB/etc/cron.d" "$SB/etc/logrotate.d" "$SB/var/log" \
     "$SB/usr/share/zoneinfo/Europe" "$STATE"
   touch "$SB/usr/share/zoneinfo/Europe/Berlin"
   echo '[]' > "$STATE/folders.json"
@@ -456,19 +540,26 @@ reset_inner() {
   rm -f "$STATE/timezone.txt" "$STATE/inactive-services.txt"
 
   # Absolute Pfade ins Sandbox-Verzeichnis umschreiben (fuer Tests)
-  sed -e "s|/tmp/|$SB/tmp/|g" \
-      -e "s|/srv/vaults|$SB/srv/vaults|g" \
-      -e "s|/home/syncthing|$SB/home/syncthing|g" \
-      -e "s|/root/|$SB/root/|g" \
-      -e "s|/etc/systemd/system|$SB/etc/systemd/system|g" \
-      -e "s|/usr/local/bin|$SB/usr/local/bin|g" \
-      -e "s|/etc/cron.d|$SB/etc/cron.d|g" \
-      -e "s|/etc/secondbrain|$SB/etc/secondbrain|g" \
-      -e "s|/usr/share/zoneinfo|$SB/usr/share/zoneinfo|g" \
-      -e "s|/etc/localtime|$SB/etc/localtime|g" \
-      -e "s|/etc/timezone|$SB/etc/timezone|g" \
-      -e "s|/var/log|$SB/var/log|g" \
-      "$INNER_SRC" > "$MKROOT/inner-sandbox.sh"
+  rewrite_paths() {
+    sed -e "s|/tmp/|$SB/tmp/|g" \
+        -e "s|/srv/vaults|$SB/srv/vaults|g" \
+        -e "s|/home/syncthing|$SB/home/syncthing|g" \
+        -e "s|/root/|$SB/root/|g" \
+        -e "s|/etc/systemd/system|$SB/etc/systemd/system|g" \
+        -e "s|/usr/local/bin|$SB/usr/local/bin|g" \
+        -e "s|/etc/cron.d|$SB/etc/cron.d|g" \
+        -e "s|/etc/logrotate.d|$SB/etc/logrotate.d|g" \
+        -e "s|/etc/secondbrain|$SB/etc/secondbrain|g" \
+        -e "s|/usr/share/zoneinfo|$SB/usr/share/zoneinfo|g" \
+        -e "s|/etc/localtime|$SB/etc/localtime|g" \
+        -e "s|/etc/timezone|$SB/etc/timezone|g" \
+        -e "s|/var/log|$SB/var/log|g" \
+        "$1"
+  }
+  rewrite_paths "$INNER_SRC" > "$MKROOT/inner-sandbox.sh"
+  rewrite_paths "$REPO/secondbrain-ctl.sh" > "$SB/usr/local/bin/secondbrain-ctl"
+  rewrite_paths "$REPO/secondbrain-cli.sh" > "$SB/usr/local/bin/secondbrain"
+  chmod 755 "$SB/usr/local/bin/secondbrain-ctl" "$SB/usr/local/bin/secondbrain"
   INNER_ENV=()
 }
 
@@ -520,7 +611,7 @@ assert_dir_exists() {
 begin "Inner: Erstinstallation (Syncthing 1.29-Pfad)"
 reset_inner
 printf 'SYNC_GUI_USER=admin\nSYNC_GUI_PASS=geheim123\n' > "$SB/root/setup.env"
-INNER_ENV=(INNER_UPDATE=0 INNER_CTID=150 INNER_TIMEZONE=Europe/Berlin)
+INNER_ENV=(INNER_UPDATE=0 INNER_CTID=150 INNER_TIMEZONE=Europe/Berlin INNER_VERSION=3.2.0)
 run_inner
 assert_rc 0 "Setup erfolgreich"
 assert_out_has "Zeitzone setzen: Europe/Berlin" "Zeitzone gesetzt"
@@ -598,8 +689,15 @@ assert_file_has "$STATE/timezone.txt" "Europe/Berlin" "Zeitzone gespeichert"
 assert_file_has "$SB/etc/timezone" "Europe/Berlin" "/etc/timezone mitgeschrieben"
 assert_file_has "$STATE/systemctl-calls.txt" "restart cron" "Cron nach Zeitzone neu gestartet"
 assert_file_has "$SB/root/DEVICE-SETUP.md" "- Zeitzone:         \`Europe/Berlin\`" "DEVICE-SETUP: Zeitzone"
-assert_file_exists "$SB/usr/local/bin/secondbrain-ctl" "secondbrain-ctl installiert"
-assert_file_has "$SB/usr/local/bin/secondbrain-ctl" "SecondBrain Status" "secondbrain-ctl Inhalt"
+assert_file_has "$SB/root/DEVICE-SETUP.md" "Installer-Version: \`3.2.0\`" "DEVICE-SETUP: Version"
+assert_file_has "$SB/root/DEVICE-SETUP.md" "secondbrain device add" "DEVICE-SETUP: Host-Befehle"
+assert_file_has "$STATE/apt-calls.txt" "logrotate" "logrotate installiert"
+assert_file_has "$SB/etc/logrotate.d/secondbrain" "$SB/var/log/secondbrain-*.log" "Logrotate konfiguriert"
+assert_file_has "$SB/etc/logrotate.d/secondbrain" "rotate 8" "Logrotate Rotation"
+assert_file_has "$SB/etc/secondbrain/version" "3.2.0" "Version-Datei geschrieben"
+assert_file_exists "$SB/usr/local/bin/secondbrain-ctl" "secondbrain-ctl vorhanden"
+if [[ -x "$SB/usr/local/bin/secondbrain-ctl" ]]; then pass "secondbrain-ctl ausfuehrbar"; else fail "secondbrain-ctl nicht ausfuehrbar"; fi
+assert_file_has "$SB/usr/local/bin/secondbrain-ctl" "SecondBrain Container-Helfer" "secondbrain-ctl Inhalt"
 
 # =============================================================================
 # Test 1b: secondbrain-ctl status/doctor (gesund + Fehlerfall)
@@ -608,7 +706,10 @@ begin "Inner: secondbrain-ctl status/doctor"
 run_ctl() {
   OUT="$(env -i PATH="$IBIN" HOME="$SB/home/root" TMPDIR="$SB/tmp" \
     MOCK_STATE="$STATE" MOCK_SB="$SB" MOCK_REAL_GIT="$REAL_GIT" \
-    MOCK_CT_IP="${MOCK_CT_IP:-10.0.0.150}" \
+    MOCK_CT_IP="${MOCK_CT_IP:-10.0.0.150}" MOCK_LOGIN_FAIL="${MOCK_LOGIN_FAIL:-0}" \
+    SB_HOST_STORAGE="${SB_HOST_STORAGE:-}" SB_HOST_STORAGE_WARN="${SB_HOST_STORAGE_WARN:-0}" \
+    SB_HOST_BACKUP="${SB_HOST_BACKUP:-}" SB_HOST_BACKUP_OK="${SB_HOST_BACKUP_OK:-0}" \
+    SB_NEW_PASS="${SB_NEW_PASS:-}" \
     bash "$SB/usr/local/bin/secondbrain-ctl" "$@" 2>&1)"
   RC=$?
 }
@@ -624,7 +725,7 @@ assert_out_has "[ OK ] Web-UI-Login funktioniert (User: admin)" "status: Login o
 assert_out_has "[ OK ] Folder 'work' (work): idle, Fehler 0" "status: Folder work idle"
 assert_out_has "[ OK ] Folder 'private' (private): idle, Fehler 0" "status: Folder private idle"
 assert_out_has "[ OK ] Automation vollstaendig" "status: Automation vollstaendig"
-assert_out_has "[ OK ] Speicher:" "status: Speicher"
+assert_out_has "[ OK ] Container-Speicher:" "status: Speicher"
 assert_out_has "[ OK ] Vault work: letzter Commit" "status: Vault work Commit"
 assert_out_has "[ OK ] Vault private: letzter Commit" "status: Vault private Commit"
 assert_out_has "Ergebnis: alles OK" "status: Ergebnis ok"
@@ -647,6 +748,240 @@ assert_out_has "Ergebnis: 1 FAIL" "status: FAIL gezaehlt"
 rm -f "$STATE/inactive-services.txt"
 run_ctl status
 assert_rc 0 "status: wieder gruen nach Dienststart"
+
+
+# =============================================================================
+# Test 1c: secondbrain-ctl Komfortbefehle (info, passwd, pending, rescan, device, agent, tls, json)
+# =============================================================================
+begin "Inner: secondbrain-ctl info/pair/version"
+run_ctl info
+assert_rc 0 "info: rc=0"
+assert_out_has "Version:          3.2.0" "info: Version"
+assert_out_has "Web-UI:           http://10.0.0.150:8384" "info: Web-UI"
+assert_out_has "Web-UI-User:      admin" "info: User"
+assert_out_has "Web-UI-Passwort:  geheim123" "info: Passwort"
+assert_out_has "Server-Device-ID: TESTDEVICEID-AAAA-BBBB" "info: Device-ID"
+assert_out_has "Folder:           work (Label: work)" "info: Folder work"
+run_ctl pair
+assert_rc 0 "pair: rc=0"
+assert_out_has "Server-Device-ID: TESTDEVICEID-AAAA-BBBB" "pair: Server-ID"
+assert_out_has "Sync-Adresse:     tcp://10.0.0.150:22000" "pair: Sync-Adresse"
+assert_out_has "secondbrain device add" "pair: Anleitung"
+run_ctl version
+assert_rc 0 "version: rc=0"
+assert_out_has "Installer 3.2.0" "version: Installer-Version"
+
+begin "Inner: secondbrain-ctl pending/rescan"
+echo "Notiz" > "$SB/srv/vaults/work/raw/neu.md"
+run_ctl pending
+assert_rc 0 "pending: rc=0"
+assert_out_has "Vault work: 1 offene Quelle(n)" "pending: Quelle gezaehlt"
+assert_out_has "neu.md" "pending: Datei gelistet"
+rm -f "$SB/srv/vaults/work/raw/neu.md"
+run_ctl pending
+assert_rc 0 "pending leer: rc=0"
+assert_out_has "Vault work: keine offenen Quellen" "pending: wieder leer"
+: > "$STATE/curl-calls.txt"
+run_ctl rescan
+assert_rc 0 "rescan: rc=0"
+assert_out_has "Rescan angestossen: work" "rescan: work"
+assert_out_has "Rescan angestossen: private" "rescan: private"
+assert_file_has "$STATE/curl-calls.txt" "folder=work" "rescan: API work"
+assert_file_has "$STATE/curl-calls.txt" "folder=private" "rescan: API private"
+
+begin "Inner: secondbrain-ctl device list/add/approve/remove"
+PENDING_ID="AAAAAAA-BBBBBBB-CCCCCCC-DDDDDDD-EEEEEEE-FFFFFFF-GGGGGGG-HHHHHHH"
+ADD_ID="2222222-3333333-4444444-5555555-6666666-7777777-2222222-3333333"
+printf '%s\n' '[{"deviceID":"TESTDEVICEID-AAAA-BBBB","name":"secondbrain","addresses":["dynamic"]}]' > "$STATE/devices.json"
+printf '{"%s":{"name":"Handy","address":"192.168.1.50:22000"}}\n' "$PENDING_ID" > "$STATE/pending.json"
+run_ctl device list
+assert_rc 0 "device list: rc=0"
+assert_out_has "Server-Device: TESTDEVICEID-AAAA-BBBB" "device list: Server-ID"
+assert_out_has "(keine weiteren Geraete)" "device list: keine Geraete"
+assert_out_has "$PENDING_ID" "device list: Pending-ID"
+assert_out_has "secondbrain device approve $PENDING_ID" "device list: Approve-Hinweis"
+
+run_ctl device add "$ADD_ID" --name Laptop --vault work
+assert_rc 0 "device add: rc=0"
+assert_out_has "Geraet hinzugefuegt: Laptop ($ADD_ID)" "device add: Ausgabe"
+assert_out_has "Geteilte Ordner: work" "device add: Ordner"
+if jq -e --arg id "$ADD_ID" 'map(select(.deviceID == $id)) | length == 1' "$STATE/devices.json" >/dev/null 2>&1; then
+  pass "device add: Geraet gespeichert"
+else
+  fail "device add: Geraet fehlt in devices.json"
+fi
+if jq -e --arg id "$ADD_ID" 'map(select(.id == "work"))[0].devices | map(.deviceID) | index($id) != null' "$STATE/folders.json" >/dev/null 2>&1; then
+  pass "device add: work geteilt"
+else
+  fail "device add: work nicht geteilt"
+fi
+if jq -e --arg id "$ADD_ID" 'map(select(.id == "private"))[0].devices // [] | map(.deviceID) | index($id) == null' "$STATE/folders.json" >/dev/null 2>&1; then
+  pass "device add: private NICHT geteilt"
+else
+  fail "device add: private faelschlich geteilt"
+fi
+
+run_ctl device list
+assert_rc 0 "device list nach add: rc=0"
+assert_out_has "$ADD_ID" "device list: neues Geraet"
+assert_out_has "Name: Laptop" "device list: Name"
+assert_out_has "Ordner: work" "device list: Ordner"
+
+run_ctl device approve "$PENDING_ID" --name Handy --vault private
+assert_rc 0 "device approve: rc=0"
+if jq -e --arg id "$PENDING_ID" 'map(select(.deviceID == $id))[0].addresses == ["192.168.1.50:22000"]' "$STATE/devices.json" >/dev/null 2>&1; then
+  pass "device approve: Pending-Adresse uebernommen"
+else
+  fail "device approve: Adresse nicht uebernommen"
+fi
+if jq -e --arg id "$PENDING_ID" 'map(select(.id == "work"))[0].devices | map(.deviceID) | index($id) == null' "$STATE/folders.json" >/dev/null 2>&1; then
+  pass "device approve: work NICHT geteilt"
+else
+  fail "device approve: work faelschlich geteilt"
+fi
+run_ctl device list
+assert_rc 0 "device list nach approve: rc=0"
+assert_out_has "Name: Handy" "device list: Handy"
+
+run_ctl device remove "$PENDING_ID"
+assert_rc 0 "device remove: rc=0"
+if jq -e --arg id "$PENDING_ID" 'map(select(.deviceID == $id)) | length == 0' "$STATE/devices.json" >/dev/null 2>&1; then
+  pass "device remove: aus Geraeteliste entfernt"
+else
+  fail "device remove: noch in devices.json"
+fi
+if jq -e --arg id "$PENDING_ID" 'map(select(.id == "private"))[0].devices | map(.deviceID) | index($id) == null' "$STATE/folders.json" >/dev/null 2>&1; then
+  pass "device remove: aus private entfernt"
+else
+  fail "device remove: noch in private"
+fi
+run_ctl device remove "$PENDING_ID"
+assert_rc 1 "device remove unbekannt: rc=1"
+
+run_ctl device add "$ADD_ID" --name X --vault foo
+assert_rc_nonzero "device add ungueltiger Vault -> Fehler"
+assert_out_has "Ungueltiger Vault" "device add: Vault-Meldung"
+run_ctl device add "$ADD_ID" --name X
+assert_rc_nonzero "device add ohne Vault -> Fehler"
+assert_out_has "Bitte --vault" "device add: Vault-Pflicht"
+run_ctl device add "kein-gueltiger-id" --name X --vault work
+assert_rc_nonzero "device add ungueltige ID -> Fehler"
+assert_out_has "Ungueltige Device-ID" "device add: ID-Meldung"
+
+begin "Inner: secondbrain-ctl agent"
+run_ctl agent status
+assert_rc 0 "agent status: rc=0"
+assert_out_has "Autonome Wartung: aus" "agent: aus"
+run_ctl agent enable
+assert_rc 0 "agent enable: rc=0"
+assert_out_has "aktiviert" "agent: enable Ausgabe"
+assert_out_has "kein Agent (opencode/claude/codex)" "agent: Warnung ohne Agent"
+assert_file_exists "$SB/etc/secondbrain/autonomous" "agent: autonomous angelegt"
+run_ctl agent status
+assert_rc 0 "agent status aktiv: rc=0"
+assert_out_has "Autonome Wartung: aktiv" "agent: aktiv"
+assert_out_has "kein Agent" "agent: Warnung im Status"
+run_ctl status
+assert_rc 0 "status mit autonomous: rc=0"
+assert_out_lacks "[FAIL]" "status: kein FAIL trotz fehlendem Agent"
+run_ctl agent disable
+assert_rc 0 "agent disable: rc=0"
+assert_out_has "deaktiviert" "agent: disable Ausgabe"
+assert_no_file "$SB/etc/secondbrain/autonomous" "agent: autonomous entfernt"
+
+begin "Inner: secondbrain-ctl tls"
+run_ctl tls status
+assert_rc 0 "tls status: rc=0"
+assert_out_has "Web-UI-TLS: aus" "tls: initial aus"
+run_ctl tls on
+assert_rc 0 "tls on: rc=0"
+assert_out_has "Web-UI-TLS aktiviert" "tls: on Ausgabe"
+assert_out_has "https://10.0.0.150:8384" "tls: https URL"
+if jq -e '.tls == true' "$STATE/gui.json" >/dev/null 2>&1; then pass "tls: gui.json tls=true"; else fail "tls: gui.json nicht umgestellt"; fi
+assert_file_has "$SB/home/syncthing/.local/state/syncthing/config.xml" 'tls="true"' "tls: config.xml"
+run_ctl status
+assert_rc 0 "status mit TLS: rc=0"
+assert_out_has "Web-UI:      https://10.0.0.150:8384" "status: https URL"
+assert_out_lacks "[FAIL]" "status mit TLS: kein FAIL"
+run_ctl tls off
+assert_rc 0 "tls off: rc=0"
+assert_out_has "Web-UI-TLS deaktiviert" "tls: off Ausgabe"
+if jq -e '.tls == false' "$STATE/gui.json" >/dev/null 2>&1; then pass "tls: gui.json tls=false"; else fail "tls: gui.json nicht zurueckgestellt"; fi
+assert_file_has "$SB/home/syncthing/.local/state/syncthing/config.xml" 'tls="false"' "tls: config.xml zurueck"
+run_ctl status
+assert_rc 0 "status nach TLS off: rc=0"
+assert_out_has "Web-UI:      http://10.0.0.150:8384" "status: wieder http"
+
+begin "Inner: secondbrain-ctl JSON, Host-Hinweise, Login-Hinweis"
+run_ctl status --json
+assert_rc 0 "json status: rc=0"
+if printf '%s' "$OUT" | jq -e '.ok == true and .version == "3.2.0" and .timezone == "Europe/Berlin" and (.checks | length) > 5' >/dev/null 2>&1; then
+  pass "json status: Felder ok"
+else
+  fail "json status: unerwartetes JSON: $(printf '%s' "$OUT" | head -c 200)"
+fi
+run_ctl doctor --json
+assert_rc 0 "json doctor: rc=0"
+if printf '%s' "$OUT" | jq -e '[.checks[] | select(.status == "info")] | length > 0' >/dev/null 2>&1; then
+  pass "json doctor: info-Checks enthalten"
+else
+  fail "json doctor: keine info-Checks"
+fi
+
+SB_HOST_STORAGE="Host-Speicher (local-lvm, lvmthin): 98.00% belegt, 3 GiB frei - Thin-Pool fast voll"
+SB_HOST_STORAGE_WARN=1
+run_ctl status
+SB_HOST_STORAGE=""
+SB_HOST_STORAGE_WARN=0
+assert_rc 0 "Host-Speicher-Warnung: rc=0"
+assert_out_has "[WARN] Host-Speicher (local-lvm, lvmthin): 98.00% belegt" "Host-Speicher: WARN"
+
+SB_HOST_BACKUP="Kein Proxmox-Backup-Job fuer Container 150 gefunden (Tipp: secondbrain backup 150)"
+SB_HOST_BACKUP_OK=0
+run_ctl doctor
+SB_HOST_BACKUP=""
+SB_HOST_BACKUP_OK=0
+assert_rc 0 "Backup-Hinweis: rc=0"
+assert_out_has "[WARN] Kein Proxmox-Backup-Job" "Backup: WARN"
+assert_out_has "secondbrain backup 150" "Backup: Tipp"
+
+MOCK_LOGIN_FAIL=1 run_ctl doctor
+MOCK_LOGIN_FAIL=0
+assert_rc 1 "Login-Fehler: rc=1"
+assert_out_has "[FAIL] Web-UI-Login fehlgeschlagen" "Login-Fehler: FAIL"
+assert_out_has "secondbrain passwd" "Login-Fehler: Hinweis auf passwd"
+
+echo "syncthing@syncthing.service" > "$STATE/inactive-services.txt"
+run_ctl status --json
+rm -f "$STATE/inactive-services.txt"
+assert_rc 1 "json FAIL: rc=1"
+if printf '%s' "$OUT" | jq -e '.ok == false and .fails >= 1' >/dev/null 2>&1; then
+  pass "json FAIL: ok=false"
+else
+  fail "json FAIL: falsches JSON"
+fi
+
+begin "Inner: secondbrain-ctl passwd"
+run_ctl passwd --password newpass123
+assert_rc 0 "passwd: rc=0"
+assert_out_has "Web-UI-Passwort gesetzt" "passwd: OK"
+assert_file_has "$SB/root/setup.env" "SYNC_GUI_PASS=newpass123" "passwd: setup.env aktualisiert"
+expected_hash="\$2a\$10\$$(printf '%s' 'newpass123' | base64 -w0)"
+if jq -e --arg pw "$expected_hash" '.user == "admin" and .password == $pw' "$STATE/gui.json" >/dev/null 2>&1; then
+  pass "passwd: neues Passwort in Syncthing-Config"
+else
+  fail "passwd: gui.json nicht aktualisiert"
+fi
+run_ctl status
+assert_rc 0 "status nach passwd: rc=0"
+run_ctl passwd
+assert_rc 0 "passwd generiert: rc=0"
+assert_out_has "Neues Passwort (generiert):" "passwd: generiertes Passwort ausgegeben"
+run_ctl status
+assert_rc 0 "status nach generiertem Passwort: rc=0"
+run_ctl passwd --password geheim123
+assert_rc 0 "passwd zuruecksetzen: rc=0"
+assert_file_has "$SB/root/setup.env" "SYNC_GUI_PASS=geheim123" "passwd: zurueckgesetzt"
 
 # =============================================================================
 # Test 2: track-pending.sh arbeitet korrekt

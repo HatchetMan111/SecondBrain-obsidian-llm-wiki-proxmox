@@ -13,9 +13,10 @@
 # =====================================================================
 # shellcheck disable=SC1090
 
-INSTALLER_VERSION="3.1.0"
+INSTALLER_VERSION="3.2.0"
 RAW_INSTALL_URL="https://raw.githubusercontent.com/HatchetMan111/SecondBrain-obsidian-llm-wiki-proxmox/main/install-obsidian-llm-wiki.sh"
 INNER_URL="${SECONDBRAIN_INNER_URL:-https://raw.githubusercontent.com/HatchetMan111/SecondBrain-obsidian-llm-wiki-proxmox/main/setup-inner.sh}"
+CTL_URL="${SECONDBRAIN_CTL_URL:-https://raw.githubusercontent.com/HatchetMan111/SecondBrain-obsidian-llm-wiki-proxmox/main/secondbrain-ctl.sh}"
 CLI_URL="${SECONDBRAIN_CLI_URL:-https://raw.githubusercontent.com/HatchetMan111/SecondBrain-obsidian-llm-wiki-proxmox/main/secondbrain-cli.sh}"
 
 set -Eeuo pipefail
@@ -43,6 +44,7 @@ UPDATE_MODE=0
 NONINTERACTIVE=0
 INNER_FILE=""
 INNER_SCRIPT=""
+CTL_SCRIPT=""
 HOST_CLI_SCRIPT=""
 CLI_VMID=""
 CREATED_CT=0
@@ -132,6 +134,7 @@ Umgebungsvariablen fuer --non-interactive (alle optional):
   CT_GW=192.168.1.1     Gateway (nur bei statischer IP)
   CT_NS=1.1.1.1         Nameserver (nur bei statischer IP, Default 1.1.1.1)
   CT_STORAGE=local-lvm  Storage fuer rootfs (Default: Thin-Pool bevorzugt)
+  CT_TEMPLATE=auto      Debian-Template: auto (13, dann 12), debian-13, debian-12
   CT_DISK=16G           Disk-Groesse in ganzen GB, 4-10000 (Default: 16G)
   CT_RAM=2048           RAM in MB, 512-131072 (Default: 2048)
   CT_CORES=2            CPU-Cores, 1-64 (Default: 2)
@@ -152,9 +155,16 @@ Beispiele:
   # Update eines bestehenden Containers
   bash -c "\$(wget -qLO - ${RAW_INSTALL_URL})" _ --update 105
 
-Status pruefen (Host-CLI, wird bei Installation/Update nach /usr/local/bin/secondbrain installiert):
-  secondbrain status [VMID]    Kurzer Gesundheitscheck
-  secondbrain doctor [VMID]    Ausfuehrlicher Check mit Details
+Host-CLI (wird bei Installation/Update nach /usr/local/bin/secondbrain installiert):
+  secondbrain status [VMID]    Kurzer Gesundheitscheck (inkl. Host-Speicher)
+  secondbrain doctor [VMID]    Ausfuehrlicher Check mit Details + Backup-Job
+  secondbrain info [VMID]      Zugangsdaten, Device-ID, Folder, Version
+  secondbrain pair [VMID]      Pairing-Anleitung
+  secondbrain device ...       Geraete hinzufuegen/entfernen/freigeben
+  secondbrain pending|rescan   Pending-Inbox/Rescan sofort
+  secondbrain passwd [VMID]    Web-UI-Passwort neu setzen
+  secondbrain backup [VMID]    vzdump-Snapshot
+  secondbrain update [VMID]    Installer-Update
 EOF
 }
 
@@ -854,7 +864,14 @@ pick_template_name() {
   fi
   [ -n "$avail" ] || return 1
 
-  for major in 12 13; do
+  local pref="${CT_TEMPLATE:-auto}" majors major
+  case "$pref" in
+    auto|"") majors="13 12" ;;
+    debian-13) majors="13" ;;
+    debian-12) majors="12" ;;
+    *) return 1 ;;
+  esac
+  for major in $majors; do
     candidates="$(printf '%s\n' "$avail" | awk '{print $NF}' \
       | grep -E "^debian-${major}-standard_[0-9.]+-[0-9]+_${arch}\\.tar\\.(zst|xz)$" \
       | sort -V | tail -n1 || true)"
@@ -863,12 +880,14 @@ pick_template_name() {
       return 0
     fi
   done
-  candidates="$(printf '%s\n' "$avail" | awk '{print $NF}' \
-    | grep -E "^debian-[0-9]+-standard_[0-9.]+-[0-9]+_${arch}\\.tar\\.(zst|xz)$" \
-    | sort -V | tail -n1 || true)"
-  if [ -n "$candidates" ]; then
-    printf '%s' "$candidates"
-    return 0
+  if [ "$pref" = "auto" ] || [ -z "$pref" ]; then
+    candidates="$(printf '%s\n' "$avail" | awk '{print $NF}' \
+      | grep -E "^debian-[0-9]+-standard_[0-9.]+-[0-9]+_${arch}\\.tar\\.(zst|xz)$" \
+      | sort -V | tail -n1 || true)"
+    if [ -n "$candidates" ]; then
+      printf '%s' "$candidates"
+      return 0
+    fi
   fi
   return 1
 }
@@ -1016,6 +1035,8 @@ run_inner_setup() {
   inner_log="${log_dir}/secondbrain-setup-${VM_ID}.log"
 
   push_to_ct "$INNER_SCRIPT" /root/inner-setup.sh
+  push_to_ct "$CTL_SCRIPT" /usr/local/bin/secondbrain-ctl
+  pct exec "$VM_ID" -- chmod 755 /usr/local/bin/secondbrain-ctl >/dev/null 2>&1 || true
   if [ "$UPDATE_MODE" != "1" ]; then
     envfile="$(mktemp)"
     add_cleanup "$envfile"
@@ -1029,7 +1050,7 @@ run_inner_setup() {
   msg_info "Setup-Log auf dem Host: $inner_log"
   trap - ERR
   set +e
-  pct exec "$VM_ID" -- env INNER_UPDATE="$UPDATE_MODE" INNER_CTID="$VM_ID" INNER_TIMEZONE="$TIMEZONE" bash /root/inner-setup.sh 2>&1 | tee "$inner_log"
+  pct exec "$VM_ID" -- env INNER_UPDATE="$UPDATE_MODE" INNER_CTID="$VM_ID" INNER_TIMEZONE="$TIMEZONE" INNER_VERSION="$INSTALLER_VERSION" bash /root/inner-setup.sh 2>&1 | tee "$inner_log"
   rc=${PIPESTATUS[0]}
   set -e
   trap 'on_error $? $LINENO "$BASH_COMMAND"' ERR
@@ -1210,6 +1231,7 @@ finalize() {
   fi
   echo
   msg_info "Status pruefen:  secondbrain status ${VM_ID}   (ausfuehrlich: secondbrain doctor ${VM_ID})"
+  msg_info "Zugang/Pairing:  secondbrain info ${VM_ID}     (Geraet verbinden: secondbrain pair ${VM_ID})"
   echo
   msg_info "Update spaeter: Installer erneut starten (bietet Update an) oder:"
   msg_info "  bash -c \"\$(wget -qLO - ${RAW_INSTALL_URL})\" _ --update ${VM_ID}"
@@ -1277,6 +1299,51 @@ resolve_inner_script() {
   done
   msg_error "setup-inner.sh konnte nicht von $INNER_URL geladen werden."
   msg_error "Netzwerk pruefen oder mit --inner-file einen lokalen Pfad angeben."
+  exit 1
+}
+
+resolve_ctl_script() {
+  local self_dir="" tmp i
+
+  if [ -n "${SECONDBRAIN_CTL_FILE:-}" ]; then
+    if [ -r "$SECONDBRAIN_CTL_FILE" ]; then
+      CTL_SCRIPT="$(readlink -f "$SECONDBRAIN_CTL_FILE")"
+      return 0
+    fi
+    msg_error "SECONDBRAIN_CTL_FILE nicht lesbar: $SECONDBRAIN_CTL_FILE"
+    exit 1
+  fi
+
+  if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+    self_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+  fi
+  if [ -n "$self_dir" ] && [ -r "$self_dir/secondbrain-ctl.sh" ]; then
+    CTL_SCRIPT="$self_dir/secondbrain-ctl.sh"
+    return 0
+  fi
+
+  tmp="$(mktemp)"
+  add_cleanup "$tmp"
+  for i in 1 2 3; do
+    if command -v curl >/dev/null 2>&1; then
+      if curl -fsSL --max-time 20 "$CTL_URL" -o "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+        CTL_SCRIPT="$tmp"
+        return 0
+      fi
+    elif command -v wget >/dev/null 2>&1; then
+      if wget -qO "$tmp" --timeout=20 "$CTL_URL" 2>/dev/null && [ -s "$tmp" ]; then
+        CTL_SCRIPT="$tmp"
+        return 0
+      fi
+    else
+      msg_error "Weder curl noch wget auf dem Host gefunden."
+      exit 1
+    fi
+    msg_warn "Download von secondbrain-ctl.sh fehlgeschlagen (Versuch $i/3) ..."
+    sleep 2
+  done
+  msg_error "secondbrain-ctl.sh konnte nicht von $CTL_URL geladen werden."
+  msg_error "Netzwerk pruefen oder mit SECONDBRAIN_CTL_FILE einen lokalen Pfad angeben."
   exit 1
 }
 
@@ -1398,6 +1465,13 @@ main() {
   header
   root_check
   check_pve
+  case "${CT_TEMPLATE:-auto}" in
+    auto|debian-13|debian-12) : ;;
+    *)
+      msg_error "Ungueltiges CT_TEMPLATE: '${CT_TEMPLATE}' (erlaubt: auto, debian-13, debian-12)."
+      exit 2
+      ;;
+  esac
   prepare_timezone
 
   if [ "$NONINTERACTIVE" != "1" ]; then
@@ -1409,6 +1483,7 @@ main() {
   fi
 
   resolve_inner_script
+  resolve_ctl_script
   resolve_cli_script
   install_host_cli
 
