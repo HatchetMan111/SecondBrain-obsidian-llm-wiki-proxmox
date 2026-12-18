@@ -39,7 +39,17 @@ require_pve() {
 }
 
 find_secondbrain_cts() {
-  local id
+  local dir="${SECONDBRAIN_LXC_DIR:-/etc/pve/lxc}" f id
+  if [ -d "$dir" ]; then
+    for f in "$dir"/*.conf; do
+      [ -e "$f" ] || continue
+      if grep -q '^description:.*SecondBrain' "$f" 2>/dev/null; then
+        id="$(basename "$f" .conf)"
+        printf '%s\n' "$id"
+      fi
+    done
+    return 0
+  fi
   pct list 2>/dev/null | awk 'NR>1 && $1 ~ /^[0-9]+$/ {print $1}' | while read -r id; do
     if pct config "$id" 2>/dev/null | grep -q '^description:.*SecondBrain'; then
       printf '%s\n' "$id"

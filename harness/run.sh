@@ -842,6 +842,7 @@ echo 0 > "$STATE/secondbrain-ctl.rc"
 run_cli() {
   OUT="$(env -i PATH="$BIN" HOME="$SB/root" TMPDIR="$SB/tmp" \
     MOCK_STATE="$STATE" MOCK_SB="$SB" MOCK_NO_CTL_HELPER="${MOCK_NO_CTL_HELPER:-0}" \
+    SECONDBRAIN_LXC_DIR="${CLI_LXC_DIR:-}" \
     bash "$REPO/secondbrain-cli.sh" "$@" 2>&1)"
   RC=$?
 }
@@ -925,6 +926,19 @@ assert_out_has "Unbekannter Befehl" "Meldung unbekannter Befehl"
 run_cli status abc
 assert_rc 2 "nicht-numerische VMID -> rc=2"
 assert_out_has "VMID muss numerisch sein" "Meldung VMID numerisch"
+
+begin "Host-CLI: schnelle Auto-Erkennung ueber /etc/pve/lxc"
+reset_state
+mkdir -p "$STATE/pve-lxc"
+printf 'hostname: secondbrain\ndescription: SecondBrain (LLM-Wiki)\n' > "$STATE/pve-lxc/123.conf"
+printf 'hostname: other\ndescription: irgendwas\n' > "$STATE/pve-lxc/124.conf"
+printf '123 running secondbrain\n' > "$STATE/pct-list.txt"
+printf 'SecondBrain Status (status)\n[ OK ] Schnell\n' > "$STATE/secondbrain-ctl.out"
+echo 0 > "$STATE/secondbrain-ctl.rc"
+CLI_LXC_DIR="$STATE/pve-lxc" run_cli status
+assert_rc 0 "Auto-Erkennung ueber conf-Dateien rc=0"
+assert_file_has "$STATE/pct-exec.txt" "123 /usr/local/bin/secondbrain-ctl status" "VMID 123 aus conf erkannt"
+assert_file_lacks "$STATE/pct-calls.txt" "pct config" "kein pct config pro Container"
 
 # --- Validierung / Fehleingaben ---
 expect_fail "VMID nicht numerisch" "Container-ID darf nur Ziffern" CT_ID=abc CT_IP=dhcp SYNC_PASS=x

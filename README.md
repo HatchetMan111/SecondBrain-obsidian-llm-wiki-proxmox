@@ -531,7 +531,7 @@ ShellCheck (`.github/workflows/shellcheck.yml`) prüft `install-obsidian-llm-wik
   interaktive Warnung mit Bestätigung („Nein“ → zurück zur Storage-/Disk-Auswahl),
   non-interaktiv `[WARN]` + Hinweis in der Zusammenfassung (Thin-Provisioning)
 - **Hilfe/Doku**: `--help` nennt `CT_TIMEZONE` und die Status-Befehle; ShellCheck-Workflow
-  prüft `secondbrain-cli.sh`; Harnesses auf 219 (Outer) und 129 (Inner) Prüfungen erweitert
+  prüft `secondbrain-cli.sh`; Harnesses auf 222 (Outer) und 129 (Inner) Prüfungen erweitert
 
 ## Änderungen in v3.0.1 (Bug- & UI-Fixes)
 
