@@ -45,11 +45,13 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Legt eine Temp-Datei an und merkt sie zur Bereinigung beim EXIT.
+# Kein Command-Substitution-Aufruf (sonst ginge TMPFILES in der Subshell verloren).
 new_tmp() {
-  local f
-  f="$(mktemp)"
-  TMPFILES+=("$f")
-  printf '%s' "$f"
+  local __var="$1" __f
+  __f="$(mktemp)"
+  TMPFILES+=("$__f")
+  printf -v "$__var" '%s' "$__f"
 }
 
 # --- Konfiguration / Zugangsdaten -------------------------------------
@@ -216,7 +218,7 @@ cmd_status() {
 
   FAILS=0
   WARNS=0
-  CHECKS_FILE="$(new_tmp)"
+  new_tmp CHECKS_FILE
 
   record() { printf '%s\t%s\n' "$1" "$2" >> "$CHECKS_FILE"; }
   ok() {
@@ -528,7 +530,7 @@ cmd_passwd() {
   fi
   cur_user="$(printf '%s' "$gui" | jq -r '.user // empty')"
   [ -n "$cur_user" ] || cur_user="$SYNC_GUI_USER"
-  tmp="$(new_tmp)"
+  new_tmp tmp
   printf '%s' "$gui" | jq --arg pw "$newpw" --arg u "$cur_user" '.user = $u | .password = $pw' > "$tmp"
   for _ in 1 2 3; do
     code="$(curl_gui -sS --max-time 10 -X PUT -H "X-API-Key: $API_KEY" \
@@ -546,7 +548,7 @@ cmd_passwd() {
     err "Passwort aendern fehlgeschlagen (Login-Test HTTP ${lc:-keine Antwort})."
     return 1
   fi
-  envtmp="$(new_tmp)"
+  new_tmp envtmp
   printf 'SYNC_GUI_USER=%q\nSYNC_GUI_PASS=%q\n' "$cur_user" "$newpw" > "$envtmp"
   chmod 600 "$envtmp"
   if mv -f "$envtmp" /root/setup.env; then
@@ -724,7 +726,7 @@ device_upsert() {
   fi
 
   existing="$(printf '%s' "$dev_json" | jq -c --arg id "$id" 'map(select(.deviceID == $id))[0] // empty' 2>/dev/null || true)"
-  tmp="$(new_tmp)"
+  new_tmp tmp
   if [ -n "$existing" ]; then
     printf '%s' "$existing" | jq --arg name "$name" --arg addr "$addr" \
       '.name = $name | .addresses = (if $addr == "dynamic" then (.addresses // ["dynamic"]) else [$addr] end)' > "$tmp"
@@ -767,7 +769,7 @@ device_upsert() {
     if printf '%s' "$fjson" | jq -e --arg id "$id" '((.devices // []) | map(.deviceID) | index($id)) != null' >/dev/null 2>&1; then
       continue
     fi
-    ftmp="$(new_tmp)"
+    new_tmp ftmp
     printf '%s' "$fjson" | jq --arg id "$id" '.devices = ((.devices // []) + [{deviceID: $id}])' > "$ftmp"
     code="$(api_send PUT "/rest/config/folders/$v" "$ftmp" || true)"
     if [ -z "$code" ] || [ "${code#2}" = "$code" ]; then
@@ -890,7 +892,7 @@ device_cmd_remove() {
       if ! printf '%s' "$fjson" | jq -e --arg id "$id" '((.devices // []) | map(.deviceID) | index($id)) != null' >/dev/null 2>&1; then
         continue
       fi
-      ftmp="$(new_tmp)"
+      new_tmp ftmp
       printf '%s' "$fjson" | jq --arg id "$id" '.devices = ((.devices // []) | map(select(.deviceID != $id)))' > "$ftmp"
       code="$(api_send PUT "/rest/config/folders/$v" "$ftmp" || true)"
       if [ -z "$code" ] || [ "${code#2}" = "$code" ]; then
@@ -983,7 +985,7 @@ cmd_tls() {
       ;;
     on|off)
       [ "$sub" = "on" ] && want="true"
-      tmp="$(new_tmp)"
+      new_tmp tmp
       for _ in 1 2 3 4 5; do
         # Nur useTLS per PATCH aendern - das Passwort-Hash in der GUI-Config bleibt unberuehrt.
         printf '{"useTLS": %s}' "$want" > "$tmp"

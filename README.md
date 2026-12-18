@@ -565,7 +565,7 @@ whiptail-Dialoge (unter PTY) sowie die Host-CLI `secondbrain` ab: Auto-Erkennung
 Mehrdeutigkeit, gestoppter Container, Exit-Codes, Host-Speicher-/Backup-Job-Checks,
 `info/pair/pending/rescan/passwd`, `device add/list/approve/remove`, `agent`, `tls`,
 `backup` (vzdump) und `update` (Installer-Aufruf).
-`harness/inner-run.sh` (244 Prüfungen) prüft Erstinstallation, Update-Idempotenz,
+`harness/inner-run.sh` (245 Prüfungen) prüft Erstinstallation, Update-Idempotenz,
 GUI-Login (Bcrypt `$2a$`), Folder-API, Scaffolding, Cron-Dateien, Zeitzone, Logrotation,
 Version-Datei, `DEVICE-SETUP.md` sowie `secondbrain-ctl`: `status/doctor` (gesund +
 Fehlerfall, JSON, Host-Hinweise, Login-Hinweis), `info`, `pair`, `passwd`, `pending`,
@@ -612,7 +612,7 @@ jedem Push.
   `doctor` sichtbar); `secondbrain update <VMID>` lädt den Installer und führt
   `--update <VMID> --non-interactive` aus.
 - **Doku & Tests**: README, `DEVICE-SETUP.md`, ShellCheck-Workflow um `secondbrain-ctl.sh`
-  erweitert; Outer-Harness **319/319**, Inner-Harness **244/244**.
+  erweitert; Outer-Harness **319/319**, Inner-Harness **245/245**.
 
 ## Änderungen in v3.1.0 (Komfort & Diagnose)
 

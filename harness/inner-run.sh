@@ -763,6 +763,11 @@ assert_out_has "Ergebnis: 1 FAIL" "status: FAIL gezaehlt"
 rm -f "$STATE/inactive-services.txt"
 run_ctl status
 assert_rc 0 "status: wieder gruen nach Dienststart"
+if compgen -G "$SB/tmp/tmp.*" >/dev/null 2>&1; then
+  fail "status: Temp-Dateien in /tmp uebrig geblieben"
+else
+  pass "status: keine Temp-Dateien in /tmp uebrig"
+fi
 
 
 # =============================================================================
