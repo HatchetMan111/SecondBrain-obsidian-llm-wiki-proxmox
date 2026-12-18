@@ -1,0 +1,658 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  Sandbox-Harness fuer setup-inner.sh
+#  Fuehrt das Container-Setupscript mit Pfad-Umschreibung in einer Sandbox aus.
+#  Gemockt: apt-get, systemctl, journalctl, runuser, syncthing, curl (REST-API),
+#  htpasswd, useradd/groupadd/getent/id, chown, hostname, git(--system).
+#  Echt: git, jq, Dateisystem-Logik, Scaffolding, Cron-Dateien, DEVICE-SETUP.
+#
+#  Aufruf: bash harness/inner-run.sh
+# =============================================================================
+set -uo pipefail
+
+REPO="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+INNER_SRC="$REPO/setup-inner.sh"
+
+PASS=0
+FAIL=0
+FAILED_MSGS=""
+CASE=""
+MKROOT="${MKROOT:-$(mktemp -d /tmp/secondbrain-inner.XXXXXX)}"
+IBIN="$MKROOT/bin"
+SB="$MKROOT/sb"
+STATE="$MKROOT/state"
+OUT=""
+RC=0
+INNER_ENV=()
+REAL_GIT="$(env -i bash -c 'PATH=/usr/bin:/bin command -v git' 2>/dev/null || true)"
+
+cleanup() {
+  if [[ "${HARNESS_KEEP:-0}" == "1" ]]; then
+    echo "HARNESS_KEEP=1 - Sandbox behalten: $MKROOT"
+  else
+    rm -rf "$MKROOT"
+  fi
+}
+trap cleanup EXIT
+
+mkdir -p "$IBIN"
+
+link_real() {
+  local tool="$1" real
+  real="$(env -i bash -c "PATH=/usr/bin:/bin command -v '$tool'" 2>/dev/null || true)"
+  if [[ -n "$real" && "$real" != "$tool" && -f "$real" ]]; then
+    ln -sf "$real" "$IBIN/$tool"
+  fi
+}
+REAL_TOOLS=(bash cat grep sed awk head tail sort tr cut wc cp mv rm mkdir rmdir mktemp
+  chmod find dirname basename tee seq date touch env ls printf base64 jq stat diff readlink)
+for t in "${REAL_TOOLS[@]}"; do
+  link_real "$t"
+done
+
+write_mock() {
+  local name="$1"
+  rm -f "$IBIN/$name"
+  cat > "$IBIN/$name"
+  chmod +x "$IBIN/$name"
+}
+
+#--- Mocks -------------------------------------------------------------------
+write_mock sleep <<'MOCK'
+#!/usr/bin/env bash
+exit 0
+MOCK
+
+write_mock apt-get <<'MOCK'
+#!/usr/bin/env bash
+HS="$(dirname "$(readlink -f "$0")")"
+MK="$(dirname "$HS")"
+ST="$MK/state"
+printf 'apt-get %s\n' "$*" >> "$ST/apt-calls.txt"
+if [[ "$*" == *"install"* && "${MOCK_APT_FAIL:-0}" == "1" ]]; then
+  echo "mock: apt-get install fehlgeschlagen" >&2
+  exit 100
+fi
+exit 0
+MOCK
+
+write_mock systemctl <<'MOCK'
+#!/usr/bin/env bash
+HS="$(dirname "$(readlink -f "$0")")"
+MK="$(dirname "$HS")"
+ST="$MK/state"
+printf 'systemctl %s\n' "$*" >> "$ST/systemctl-calls.txt"
+if [[ "${1:-}" == "status" ]]; then
+  echo "mock: active (running)"
+fi
+exit 0
+MOCK
+
+write_mock journalctl <<'MOCK'
+#!/usr/bin/env bash
+HS="$(dirname "$(readlink -f "$0")")"
+MK="$(dirname "$HS")"
+ST="$MK/state"
+printf 'journalctl %s\n' "$*" >> "$ST/journalctl-calls.txt"
+echo "mock: journal"
+exit 0
+MOCK
+
+write_mock chown <<'MOCK'
+#!/usr/bin/env bash
+exit 0
+MOCK
+
+write_mock useradd <<'MOCK'
+#!/usr/bin/env bash
+HS="$(dirname "$(readlink -f "$0")")"
+MK="$(dirname "$HS")"
+ST="$MK/state"
+printf 'useradd %s\n' "$*" >> "$ST/useradd-calls.txt"
+touch "$ST/user-exists"
+exit 0
+MOCK
+
+write_mock groupadd <<'MOCK'
+#!/usr/bin/env bash
+HS="$(dirname "$(readlink -f "$0")")"
+MK="$(dirname "$HS")"
+ST="$MK/state"
+printf 'groupadd %s\n' "$*" >> "$ST/groupadd-calls.txt"
+exit 0
+MOCK
+
+write_mock getent <<'MOCK'
+#!/usr/bin/env bash
+# Gruppe syncthing existiert anfangs nicht
+if [[ "${1:-}" == "group" ]]; then
+  HS="$(dirname "$(readlink -f "$0")")"
+  MK="$(dirname "$HS")"
+  ST="$MK/state"
+  [[ -f "$ST/group-exists" ]] && exit 0
+  exit 1
+fi
+exit 0
+MOCK
+
+write_mock id <<'MOCK'
+#!/usr/bin/env bash
+HS="$(dirname "$(readlink -f "$0")")"
+MK="$(dirname "$HS")"
+ST="$MK/state"
+if [[ "${1:-}" == "-u" && "${2:-}" == "syncthing" ]]; then
+  [[ -f "$ST/user-exists" ]] && exit 0
+  exit 1
+fi
+echo 1000
+exit 0
+MOCK
+
+write_mock runuser <<'MOCK'
+#!/usr/bin/env bash
+# runuser -u USER -- CMD...  (im Test ohne echten Userwechsel)
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -u) shift 2 ;;
+    --) shift; break ;;
+    -l|-g|-G) shift 2 ;;
+    *) break ;;
+  esac
+done
+exec "$@"
+MOCK
+
+write_mock hostname <<'MOCK'
+#!/usr/bin/env bash
+case "${1:-}" in
+  -I) echo "${MOCK_CT_IP:-10.0.0.150}" ;;
+  -s) echo "secondbrain" ;;
+  *) echo "secondbrain" ;;
+esac
+MOCK
+
+write_mock syncthing <<'MOCK'
+#!/usr/bin/env bash
+HS="$(dirname "$(readlink -f "$0")")"
+MK="$(dirname "$HS")"
+ST="$MK/state"
+printf 'syncthing %s\n' "$*" >> "$ST/syncthing-calls.txt"
+home="${HOME:-}"
+[ -n "$home" ] || home="$MK/sb/home/syncthing"
+base="$home/.local/state/syncthing"
+if [[ "${MOCK_SYNC_OLD_PATH:-0}" == "1" ]]; then
+  base="$home/.config/syncthing"
+fi
+case "${1:-}" in
+  serve)
+    if [[ "$*" == *"--paths"* ]]; then
+      printf 'Configuration file:\n\t%s\n\n' "$base/config.xml"
+      printf 'Device private key & certificate files:\n\t%s\n\t%s\n\n' "$base/cert.pem" "$base/key.pem"
+      exit 0
+    fi
+    exit 0
+    ;;
+  generate)
+    mkdir -p "$base"
+    if [[ ! -f "$base/config.xml" ]]; then
+      cat > "$base/config.xml" <<XML
+<configuration version="37">
+    <device id="TESTDEVICEID-AAAA-BBBB" name="test"></device>
+    <gui enabled="true" tls="false">
+        <address>127.0.0.1:8384</address>
+        <apikey>TESTAPIKEY</apikey>
+        <theme>default</theme>
+    </gui>
+</configuration>
+XML
+    fi
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+MOCK
+
+write_mock htpasswd <<'MOCK'
+#!/usr/bin/env bash
+# unterstuetzt: htpasswd -niB -C 10 USER (Passwort stdin) und -nbB USER PASS
+user=""
+pass=""
+stdin_mode=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -C) shift 2 ;;
+    -*i*) stdin_mode=1; shift ;;
+    -*) shift ;;
+    *)
+      if [[ -z "$user" ]]; then user="$1"; else pass="$1"; fi
+      shift
+      ;;
+  esac
+done
+if [[ "$stdin_mode" == "1" || -z "$pass" ]]; then
+  IFS= read -r pass || true
+fi
+printf '%s:$2y$10$%s\n' "$user" "$(printf '%s' "$pass" | base64 -w0)"
+MOCK
+
+write_mock git <<'MOCK'
+#!/usr/bin/env bash
+for a in "$@"; do
+  if [[ "$a" == "--system" ]]; then
+    for b in "$@"; do
+      if [[ "$b" == "--get-all" ]]; then exit 1; fi
+    done
+    exit 0
+  fi
+done
+exec "$MOCK_REAL_GIT" "$@"
+MOCK
+
+write_mock curl <<'MOCK'
+#!/usr/bin/env bash
+HS="$(dirname "$(readlink -f "$0")")"
+MK="$(dirname "$HS")"
+ST="$MK/state"
+printf 'curl %s\n' "$*" >> "$ST/curl-calls.txt"
+
+method="GET"
+url=""
+out=""
+wfmt=""
+datafile=""
+headers=()
+userpass=""
+args=("$@")
+i=0
+while (( i < ${#args[@]} )); do
+  a="${args[$i]}"
+  case "$a" in
+    -o|--output) out="${args[$((i+1))]:-}"; i=$((i+2)) ;;
+    -w|--write-out) wfmt="${args[$((i+1))]:-}"; i=$((i+2)) ;;
+    -H|--header) headers+=("${args[$((i+1))]:-}"); i=$((i+2)) ;;
+    -X|--request) method="${args[$((i+1))]:-}"; i=$((i+2)) ;;
+    --data-binary|-d|--data) datafile="${args[$((i+1))]:-}"; i=$((i+2)) ;;
+    -u|--user) userpass="${args[$((i+1))]:-}"; i=$((i+2)) ;;
+    --max-time|-m) i=$((i+2)) ;;
+    http://*|https://*) url="$a"; i=$((i+1)) ;;
+    *) i=$((i+1)) ;;
+  esac
+done
+path="${url#http://127.0.0.1:8384}"
+path="${path#http://10.0.0.150:8384}"
+
+code=200
+body=""
+resp_file=""
+
+if [[ -n "$userpass" ]]; then
+  u="${userpass%%:*}"
+  p="${userpass#*:}"
+  expected="\$2a\$10\$$(printf '%s' "$p" | base64 -w0)"
+  if [[ "${MOCK_LOGIN_FAIL:-0}" == "1" ]]; then
+    code=401
+  elif [[ -f "$ST/gui.json" ]] && jq -e --arg u "$u" --arg pw "$expected" \
+      '.user == $u and .password == $pw' "$ST/gui.json" >/dev/null 2>&1; then
+    code=200
+  else
+    code=401
+  fi
+  if [[ "$code" == "200" && "$path" == "/rest/system/status" ]]; then
+    body='{"myID":"TESTDEVICEID-AAAA-BBBB"}'
+  fi
+else
+  key=""
+  for h in "${headers[@]}"; do
+    case "$h" in
+      "X-API-Key:"*) key="${h#X-API-Key:}"; key="${key# }" ;;
+    esac
+  done
+  if [[ "${#headers[@]}" -gt 0 && "$key" != "TESTAPIKEY" ]]; then
+    code=403
+    body="bad api key"
+  elif [[ "${MOCK_API_DOWN:-0}" == "1" && "$path" == "/rest/system/version" ]]; then
+    exit 7
+  else
+    case "${method}:${path}" in
+      GET:/rest/system/version)
+        body='{"version":"1.29.5"}'
+        ;;
+      GET:/rest/system/status)
+        body='{"myID":"TESTDEVICEID-AAAA-BBBB"}'
+        ;;
+      GET:/rest/config/gui)
+        if [[ -f "$ST/gui.json" ]]; then
+          resp_file="$ST/gui.json"
+        else
+          body='{"enabled":true,"address":"127.0.0.1:8384","apiKey":"TESTAPIKEY","theme":"default"}'
+        fi
+        ;;
+      PUT:/rest/config/gui)
+        df="${datafile#@}"
+        if [[ "${MOCK_GUI_PUT_FAIL:-0}" == "1" ]]; then
+          code=500
+          body="mock put fail"
+        elif [[ -f "$df" ]] && jq -e '.user and .password' "$df" >/dev/null 2>&1; then
+          cp "$df" "$ST/gui.json"
+        else
+          code=400
+          body="invalid gui json"
+        fi
+        ;;
+      GET:/rest/config/folders)
+        if [[ -f "$ST/folders.json" ]]; then
+          resp_file="$ST/folders.json"
+        else
+          body='[]'
+        fi
+        ;;
+      POST:/rest/config/folders)
+        df="${datafile#@}"
+        if [[ "${MOCK_FOLDER_REJECT:-0}" == "1" ]]; then
+          code=400
+          body="mock folder reject"
+        elif [[ -f "$df" ]] && jq -e '.id and .label and .path and (.versioning.params | to_entries | all(.value | type == "string"))' "$df" >/dev/null 2>&1; then
+          cur="$ST/folders.json"
+          [[ -f "$cur" ]] || echo '[]' > "$cur"
+          jq --slurpfile new "$df" '. + $new' "$cur" > "$cur.tmp" && mv "$cur.tmp" "$cur"
+        else
+          code=400
+          body="invalid folder json"
+        fi
+        ;;
+      *)
+        code=404
+        body="not found"
+        ;;
+    esac
+  fi
+fi
+
+if [[ -n "$wfmt" ]]; then
+  printf '%s' "$code"
+  exit 0
+fi
+if (( code >= 400 )); then
+  [[ -n "$body" ]] && printf '%s' "$body" >&2
+  exit 22
+fi
+if [[ -n "$resp_file" ]]; then
+  if [[ -n "$out" && "$out" != "/dev/null" ]]; then
+    cp "$resp_file" "$out"
+  else
+    cat "$resp_file"
+  fi
+elif [[ -n "$out" && "$out" != "/dev/null" ]]; then
+  [[ -n "$body" ]] && printf '%s' "$body" > "$out"
+else
+  [[ -n "$body" ]] && printf '%s' "$body"
+fi
+exit 0
+MOCK
+
+#--- Sandbox / Helfer --------------------------------------------------------
+reset_inner() {
+  rm -rf "$SB" "$STATE" "$MKROOT/inner-sandbox.sh"
+  mkdir -p "$SB/root" "$SB/tmp" "$SB/home/root" "$SB/srv/vaults" \
+    "$SB/etc/systemd/system" "$SB/usr/local/bin" "$SB/etc/cron.d" "$SB/var/log" "$STATE"
+  echo '[]' > "$STATE/folders.json"
+  : > "$STATE/curl-calls.txt"
+  : > "$STATE/systemctl-calls.txt"
+
+  # Absolute Pfade ins Sandbox-Verzeichnis umschreiben (fuer Tests)
+  sed -e "s|/tmp/|$SB/tmp/|g" \
+      -e "s|/srv/vaults|$SB/srv/vaults|g" \
+      -e "s|/home/syncthing|$SB/home/syncthing|g" \
+      -e "s|/root/|$SB/root/|g" \
+      -e "s|/etc/systemd/system|$SB/etc/systemd/system|g" \
+      -e "s|/usr/local/bin|$SB/usr/local/bin|g" \
+      -e "s|/etc/cron.d|$SB/etc/cron.d|g" \
+      -e "s|/etc/secondbrain|$SB/etc/secondbrain|g" \
+      -e "s|/var/log|$SB/var/log|g" \
+      "$INNER_SRC" > "$MKROOT/inner-sandbox.sh"
+  INNER_ENV=()
+}
+
+run_inner() {
+  OUT="$(env -i PATH="$IBIN" HOME="$SB/home/root" TMPDIR="$SB/tmp" \
+    MOCK_STATE="$STATE" MOCK_SB="$SB" MOCK_REAL_GIT="$REAL_GIT" \
+    MOCK_CT_IP="${MOCK_CT_IP:-10.0.0.150}" \
+    ${INNER_ENV[@]+"${INNER_ENV[@]}"} \
+    bash "$MKROOT/inner-sandbox.sh" 2>&1)"
+  RC=$?
+}
+
+begin() {
+  CASE="$1"
+  echo
+  echo "== $CASE"
+}
+pass() { PASS=$((PASS+1)); printf '  ok   %s\n' "$1"; }
+fail() {
+  FAIL=$((FAIL+1))
+  FAILED_MSGS+="  FAIL [$CASE] $1"$'\n'
+  printf '  FAIL %s\n' "$1"
+}
+assert_rc() {
+  if [[ "$RC" -eq "$1" ]]; then pass "$2"; else fail "$2 (rc=$RC, erwartet $1)"; fi
+}
+assert_rc_nonzero() {
+  if [[ "$RC" -ne 0 ]]; then pass "$1"; else fail "$1 (rc=0)"; fi
+}
+assert_out_has() {
+  if printf '%s' "$OUT" | grep -qF -- "$1"; then pass "$2"; else fail "$2 (Ausgabe ohne: $1)"; fi
+}
+assert_out_lacks() {
+  if printf '%s' "$OUT" | grep -qF -- "$1"; then fail "$2 (Ausgabe enthaelt: $1)"; else pass "$2"; fi
+}
+assert_file_has() {
+  if [[ -f "$1" ]] && grep -qF -- "$2" "$1"; then pass "$3"; else fail "$3 (Datei $1 ohne: $2)"; fi
+}
+assert_file_exists() {
+  if [[ -f "$1" ]]; then pass "$2"; else fail "$2 (Datei fehlt: $1)"; fi
+}
+assert_dir_exists() {
+  if [[ -d "$1" ]]; then pass "$2"; else fail "$2 (Verzeichnis fehlt: $1)"; fi
+}
+
+# =============================================================================
+# Test 1: Erstinstallation (Debian-13-Pfad .local/state/syncthing)
+# =============================================================================
+begin "Inner: Erstinstallation (Syncthing 1.29-Pfad)"
+reset_inner
+printf 'SYNC_GUI_USER=admin\nSYNC_GUI_PASS=geheim123\n' > "$SB/root/setup.env"
+INNER_ENV=(INNER_UPDATE=0 INNER_CTID=150)
+run_inner
+assert_rc 0 "Setup erfolgreich"
+assert_out_has "Web-UI-Login verifiziert (User: admin)" "GUI-Login verifiziert"
+assert_out_has "[9/9] Geraete-Anleitung schreiben" "letzter Schritt erreicht"
+assert_out_lacks "FEHLER" "keine Fehlerausgabe"
+assert_dir_exists "$SB/home/syncthing/.local/state/syncthing" "Config im State-Pfad (Debian 13)"
+assert_file_has "$SB/etc/systemd/system/syncthing@syncthing.service.d/override.conf" "ReadWritePaths=$SB/srv/vaults" "systemd-Override"
+assert_file_has "$SB/etc/systemd/system/syncthing@syncthing.service.d/override.conf" "[Service]" "Override-Sektion"
+for vault in work private; do
+  assert_file_exists "$SB/srv/vaults/$vault/index.md" "$vault/index.md"
+  assert_file_exists "$SB/srv/vaults/$vault/log.md" "$vault/log.md"
+  assert_file_exists "$SB/srv/vaults/$vault/AGENTS.md" "$vault/AGENTS.md"
+  assert_file_exists "$SB/srv/vaults/$vault/CLAUDE.md" "$vault/CLAUDE.md"
+  assert_file_exists "$SB/srv/vaults/$vault/pending.md" "$vault/pending.md"
+  assert_file_exists "$SB/srv/vaults/$vault/.meta/ingested.txt" "$vault/.meta/ingested.txt"
+  assert_file_exists "$SB/srv/vaults/$vault/.stignore" "$vault/.stignore"
+  assert_dir_exists "$SB/srv/vaults/$vault/raw" "$vault/raw"
+  assert_dir_exists "$SB/srv/vaults/$vault/wiki" "$vault/wiki"
+done
+if [[ -d "$SB/srv/vaults/work/.git" ]]; then
+  commits="$(git -C "$SB/srv/vaults/work" log --oneline 2>/dev/null | wc -l)"
+  if [[ "$commits" -eq 1 ]]; then pass "Git-Initial-Commit vorhanden"; else fail "Git-Commits: $commits"; fi
+  if [[ "$(git -C "$SB/srv/vaults/work" status --porcelain | wc -l)" -eq 0 ]]; then pass "Arbeitsbaum sauber"; else fail "Arbeitsbaum nicht sauber"; fi
+else
+  fail "Git-Repo work fehlt"
+fi
+assert_file_has "$STATE/gui.json" '"address": "0.0.0.0:8384"' "GUI-Adresse 0.0.0.0:8384"
+if jq -e '.user == "admin" and (.password | startswith("$2a$10$"))' "$STATE/gui.json" >/dev/null 2>&1; then
+  pass "GUI-Passwort als \$2a\$ gespeichert"
+else
+  fail "GUI-Passwort nicht korrekt normalisiert: $(jq -r '.password' "$STATE/gui.json" 2>/dev/null | cut -c1-12)"
+fi
+if jq -e '.password | startswith("$2y$")' "$STATE/gui.json" >/dev/null 2>&1; then
+  fail "GUI-Passwort enthaelt noch \$2y\$"
+else
+  pass "GUI-Passwort ist nicht mehr \$2y\$"
+fi
+if jq -e 'length == 2' "$STATE/folders.json" >/dev/null 2>&1; then pass "2 Syncthing-Folder angelegt"; else fail "Folder-Anzahl != 2"; fi
+assert_file_has "$STATE/folders.json" "\"label\": \"work\"" "Folder work"
+assert_file_has "$STATE/folders.json" "\"label\": \"private\"" "Folder private"
+assert_file_has "$STATE/folders.json" '"id": "work"' "Folder-ID work deterministisch"
+if jq -e '[.[] | select(.versioning.params.cleanInterval | type != "string")] | length == 0' "$STATE/folders.json" >/dev/null 2>&1; then
+  pass "Versioning-Params sind Strings"
+else
+  fail "Versioning-Params nicht als Strings"
+fi
+assert_file_exists "$SB/etc/cron.d/vault-git" "Cron vault-git"
+assert_file_exists "$SB/etc/cron.d/secondbrain-maintain" "Cron secondbrain-maintain"
+assert_file_has "$SB/etc/cron.d/vault-git" "runuser -u syncthing" "Git-Cron laeuft als syncthing"
+assert_file_has "$SB/etc/cron.d/secondbrain-maintain" "track-pending.sh" "Pending-Cron"
+assert_file_has "$SB/etc/cron.d/secondbrain-maintain" "secondbrain-maintain-cron" "Wartungs-Cron"
+assert_file_exists "$SB/usr/local/bin/vault-git-commit" "vault-git-commit"
+assert_file_exists "$SB/usr/local/bin/track-pending.sh" "track-pending.sh"
+assert_file_exists "$SB/usr/local/bin/secondbrain-maintain-cron" "secondbrain-maintain-cron"
+assert_dir_exists "$SB/etc/secondbrain" "Verzeichnis /etc/secondbrain (autonomous anlegbar)"
+assert_file_has "$SB/root/DEVICE-SETUP.md" "10.0.0.150" "DEVICE-SETUP: IP"
+assert_file_has "$SB/root/DEVICE-SETUP.md" "TESTDEVICEID-AAAA-BBBB" "DEVICE-SETUP: Device-ID"
+assert_file_has "$SB/root/DEVICE-SETUP.md" "--update 150" "DEVICE-SETUP: Update-Hinweis mit CTID"
+assert_file_has "$SB/root/DEVICE-SETUP.md" "(User: \`admin\`)" "DEVICE-SETUP: Web-UI-User"
+assert_file_has "$SB/root/DEVICE-SETUP.md" "-> \`work\`" "DEVICE-SETUP: Folder work"
+if [[ "$(stat -c '%a' "$SB/root/DEVICE-SETUP.md")" == "600" ]]; then pass "DEVICE-SETUP Rechte 600"; else fail "DEVICE-SETUP Rechte: $(stat -c '%a' "$SB/root/DEVICE-SETUP.md")"; fi
+assert_file_has "$STATE/curl-calls.txt" "-X PUT" "GUI-Config per PUT gesetzt"
+assert_file_has "$STATE/curl-calls.txt" "/rest/config/folders" "Folder-API genutzt"
+assert_file_has "$STATE/systemctl-calls.txt" "enable syncthing@syncthing.service" "Dienst enabled"
+assert_file_has "$STATE/systemctl-calls.txt" "restart syncthing@syncthing.service" "Dienst gestartet"
+
+# =============================================================================
+# Test 2: track-pending.sh arbeitet korrekt
+# =============================================================================
+begin "Inner: track-pending.sh (Inbox + ingested.txt)"
+echo "Artikel" > "$SB/srv/vaults/work/raw/artikel.md"
+TMPDIR="$SB/tmp" bash "$SB/usr/local/bin/track-pending.sh"
+assert_file_has "$SB/srv/vaults/work/pending.md" "- [ ] artikel.md" "neue Quelle gelistet"
+assert_file_has "$SB/srv/vaults/work/pending.md" "entdeckt:" "Entdeckungsdatum"
+echo "artikel.md" >> "$SB/srv/vaults/work/.meta/ingested.txt"
+TMPDIR="$SB/tmp" bash "$SB/usr/local/bin/track-pending.sh"
+assert_file_has "$SB/srv/vaults/work/pending.md" "Alle Quellen verarbeitet" "verarbeitete Quelle verschwunden"
+if grep -qF "artikel.md" "$SB/srv/vaults/work/pending.md"; then fail "artikel.md noch in pending.md"; else pass "artikel.md nicht mehr in pending.md"; fi
+
+# =============================================================================
+# Test 3: Update-Modus (idempotent, erhaelt Vaults + GUI + Folder-IDs)
+# =============================================================================
+begin "Inner: Update-Modus idempotent"
+# Bestehende Daten simulieren
+printf '# Mein Index\n\nEigener Inhalt.\n' > "$SB/srv/vaults/work/index.md"
+mkdir -p "$SB/srv/vaults/work/wiki"
+printf '# Notiz\n' > "$SB/srv/vaults/work/wiki/notiz.md"
+rm -f "$SB/srv/vaults/private/CLAUDE.md"
+jq '.user = "bestehend" | .password = "$2a$10$UNVERAENDERT"' "$STATE/gui.json" > "$STATE/gui.json.tmp" && mv "$STATE/gui.json.tmp" "$STATE/gui.json"
+: > "$STATE/curl-calls.txt"
+: > "$STATE/useradd-calls.txt"
+INNER_ENV=(INNER_UPDATE=1 INNER_CTID=150)
+run_inner
+assert_rc 0 "Update erfolgreich"
+assert_out_has "bestehende Anmeldung bleibt unveraendert" "GUI-Auth uebersprungen"
+assert_out_lacks "Web-UI-Login verifiziert" "keine erneute Login-Pruefung"
+assert_file_has "$SB/srv/vaults/work/index.md" "Eigener Inhalt." "index.md erhalten"
+assert_file_has "$SB/srv/vaults/work/wiki/notiz.md" "# Notiz" "eigene Wiki-Seite erhalten"
+assert_file_exists "$SB/srv/vaults/private/CLAUDE.md" "fehlende Schema-Datei ergaenzt"
+assert_file_has "$SB/srv/vaults/work/pending.md" "Alle Quellen verarbeitet" "pending.md nicht ueberschrieben"
+assert_file_has "$SB/srv/vaults/work/.meta/ingested.txt" "artikel.md" "ingested.txt erhalten"
+if jq -e 'length == 2' "$STATE/folders.json" >/dev/null 2>&1; then pass "weiterhin genau 2 Folder (keine Duplikate)"; else fail "Folder-Anzahl nach Update != 2"; fi
+if jq -e '.user == "bestehend" and .password == "$2a$10$UNVERAENDERT"' "$STATE/gui.json" >/dev/null 2>&1; then
+  pass "bestehende GUI-Zugangsdaten unveraendert"
+else
+  fail "GUI-Zugangsdaten wurden im Update ueberschrieben"
+fi
+if grep -qF "PUT" "$STATE/curl-calls.txt"; then fail "Update hat GUI-Config per PUT geschrieben"; else pass "kein GUI-PUT im Update"; fi
+if [[ -f "$STATE/useradd-calls.txt" ]]; then
+  if [[ -s "$STATE/useradd-calls.txt" ]]; then fail "useradd erneut aufgerufen"; else pass "kein erneutes useradd"; fi
+fi
+commits_after="$(git -C "$SB/srv/vaults/work" log --oneline 2>/dev/null | wc -l)"
+if [[ "$commits_after" -eq 1 ]]; then pass "Update erzeugt keinen ungewollten Commit"; else fail "Commit-Anzahl nach Update: $commits_after"; fi
+assert_file_has "$SB/root/DEVICE-SETUP.md" "-> \`work\`" "DEVICE-SETUP weiterhin mit Folder-IDs"
+assert_file_has "$SB/root/DEVICE-SETUP.md" "--update 150" "DEVICE-SETUP Update-Hinweis erhalten"
+
+# =============================================================================
+# Test 4: Alte Debian-12-Pfadvariante (.config/syncthing)
+# =============================================================================
+begin "Inner: Erstinstallation mit altem Config-Pfad (Debian 12)"
+reset_inner
+printf 'SYNC_GUI_USER=admin\nSYNC_GUI_PASS=geheim123\n' > "$SB/root/setup.env"
+INNER_ENV=(INNER_UPDATE=0 INNER_CTID=151 MOCK_SYNC_OLD_PATH=1)
+run_inner
+assert_rc 0 "Setup erfolgreich"
+assert_dir_exists "$SB/home/syncthing/.config/syncthing" "Config im .config-Pfad (Debian 12)"
+assert_out_has "Web-UI-Login verifiziert" "Login verifiziert (alter Pfad)"
+
+# =============================================================================
+# Test 5: Login-Fehlschlag ist Warnung, Setup laeuft weiter
+# =============================================================================
+begin "Inner: Login-Test schlaegt fehl (Warnung, kein Abbruch)"
+reset_inner
+printf 'SYNC_GUI_USER=admin\nSYNC_GUI_PASS=geheim123\n' > "$SB/root/setup.env"
+INNER_ENV=(INNER_UPDATE=0 INNER_CTID=152 MOCK_LOGIN_FAIL=1)
+run_inner
+assert_rc 0 "Setup trotz Login-Warnung erfolgreich"
+assert_out_has "WARNUNG: Web-UI-Login-Test fehlgeschlagen" "Warnung ausgegeben"
+assert_file_has "$STATE/systemctl-calls.txt" "restart syncthing@syncthing.service" "Neustart versucht"
+
+# =============================================================================
+# Test 6: Syncthing-API nicht erreichbar -> harter Abbruch mit Diagnose
+# =============================================================================
+begin "Inner: API nicht erreichbar -> Abbruch"
+reset_inner
+printf 'SYNC_GUI_USER=admin\nSYNC_GUI_PASS=geheim123\n' > "$SB/root/setup.env"
+INNER_ENV=(INNER_UPDATE=0 INNER_CTID=153 MOCK_API_DOWN=1)
+run_inner
+assert_rc_nonzero "Abbruch bei API-Fehler"
+assert_out_has "Syncthing-API ist unter 127.0.0.1:8384 nicht erreichbar" "klare Fehlermeldung"
+assert_file_exists "$STATE/journalctl-calls.txt" "journalctl genutzt"
+
+# =============================================================================
+# Test 7: GUI-PUT schlaegt fehl -> Abbruch
+# =============================================================================
+begin "Inner: GUI-PUT schlaegt fehl -> Abbruch"
+reset_inner
+printf 'SYNC_GUI_USER=admin\nSYNC_GUI_PASS=geheim123\n' > "$SB/root/setup.env"
+INNER_ENV=(INNER_UPDATE=0 INNER_CTID=154 MOCK_GUI_PUT_FAIL=1)
+run_inner
+assert_rc_nonzero "Abbruch bei GUI-PUT-Fehler"
+assert_out_has "GUI-Konfiguration konnte nicht gespeichert werden (HTTP 500)" "GUI-PUT-Fehlermeldung"
+assert_file_exists "$SB/root/setup.env" "setup.env unberuehrt"
+
+# =============================================================================
+# Test 8: Folder-API lehnt ab -> Abbruch
+# =============================================================================
+begin "Inner: Folder-API lehnt ab -> Abbruch"
+reset_inner
+printf 'SYNC_GUI_USER=admin\nSYNC_GUI_PASS=geheim123\n' > "$SB/root/setup.env"
+INNER_ENV=(INNER_UPDATE=0 INNER_CTID=155 MOCK_FOLDER_REJECT=1)
+run_inner
+assert_rc_nonzero "Abbruch bei Folder-Fehler"
+assert_out_has "Folder 'work' konnte nicht angelegt werden" "Folder-Fehlermeldung"
+
+echo
+echo "============================================================"
+echo "  Inner-Ergebnis: $PASS bestanden, $FAIL fehlgeschlagen"
+echo "============================================================"
+if [[ "$FAIL" -gt 0 ]]; then
+  echo
+  echo "Fehlgeschlagen:"
+  printf '%s' "$FAILED_MSGS"
+  echo
+  echo "Letzte Ausgabe ($CASE):"
+  printf '%s\n' "$OUT" | tail -n 30
+  if [[ "${HARNESS_KEEP:-0}" != "1" ]]; then
+    rm -rf "$MKROOT"
+  fi
+  exit 1
+fi
+exit 0

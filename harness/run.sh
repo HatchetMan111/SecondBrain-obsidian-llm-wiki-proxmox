@@ -1,0 +1,1007 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  Mock-Harness fuer den SecondBrain-Installer
+#  Testet den Outer-Installer gegen gemockte Proxmox-Befehle (pct, pvesm,
+#  pveam, pvesh, qm, whiptail, curl, ip) - ohne echten Proxmox-Host.
+#
+#  Aufruf:  bash harness/run.sh
+#           HARNESS_KEEP=1 bash harness/run.sh    (Sandbox behalten)
+# =============================================================================
+set -uo pipefail
+
+REPO="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+OUTER="$REPO/install-obsidian-llm-wiki.sh"
+INNER_SRC="$REPO/setup-inner.sh"
+
+if [[ $EUID -ne 0 ]]; then
+  exec unshare -rm bash "$0" "$@"
+fi
+
+PASS=0
+FAIL=0
+FAILED_MSGS=""
+CASE=""
+MKROOT="${MKROOT:-$(mktemp -d /tmp/secondbrain-harness.XXXXXX)}"
+BIN="$MKROOT/bin"
+SB="$MKROOT/sb"
+STATE="$MKROOT/state"
+LOG="$MKROOT/last.log"
+OUT=""
+RC=0
+CASE_ENV=()
+CASE_ARGS=()
+CASE_NO_INNER=0
+CASE_VIA_STDIN=0
+
+cleanup() {
+  if [[ "${HARNESS_KEEP:-0}" == "1" ]]; then
+    echo "HARNESS_KEEP=1 - Sandbox behalten: $MKROOT"
+  else
+    rm -rf "$MKROOT"
+  fi
+}
+trap cleanup EXIT
+
+mkdir -p "$BIN" "$SB/root" "$SB/tmp" "$STATE/logs"
+
+#--- Reale Tools in die Mock-PATH verlinken (env -i umgeht Profil-Aliase) ----
+link_real() {
+  local tool="$1" real
+  real="$(env -i bash -c "PATH=/usr/bin:/bin command -v '$tool'" 2>/dev/null || true)"
+  if [[ -n "$real" && "$real" != "$tool" && -f "$real" ]]; then
+    ln -sf "$real" "$BIN/$tool"
+  fi
+}
+REAL_TOOLS=(bash cat grep sed awk head tail sort tr cut wc cp mv rm mkdir rmdir mktemp
+  chmod readlink dirname basename tee seq date touch env id stat ls uname printf)
+for t in "${REAL_TOOLS[@]}"; do
+  link_real "$t"
+done
+
+#--- Mocks -------------------------------------------------------------------
+write_mock() { # $1 = Name, stdin = Inhalt
+  local name="$1"
+  rm -f "$BIN/$name"
+  cat > "$BIN/$name"
+  chmod +x "$BIN/$name"
+}
+
+write_mock sleep <<'MOCK'
+#!/usr/bin/env bash
+exit 0
+MOCK
+
+write_mock pveversion <<'MOCK'
+#!/usr/bin/env bash
+echo "pve-manager/8.4.1/abcdef12 (running kernel: 6.8.12-pve)"
+MOCK
+
+write_mock dpkg <<'MOCK'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "--print-architecture" ]]; then
+  echo "${MOCK_ARCH:-amd64}"
+  exit 0
+fi
+exit 0
+MOCK
+
+write_mock pvesh <<'MOCK'
+#!/usr/bin/env bash
+HS="$(dirname "$(readlink -f "$0")")"
+MK="$(dirname "$HS")"
+ST="$MK/state"
+if [[ "$*" == *"nextid"* ]]; then
+  printf '%s\n' "${MOCK_NEXTID:-150}"
+  exit 0
+fi
+exit 0
+MOCK
+
+write_mock ip <<'MOCK'
+#!/usr/bin/env bash
+HS="$(dirname "$(readlink -f "$0")")"
+MK="$(dirname "$HS")"
+ST="$MK/state"
+if [[ "$*" == *"link show dev"* ]]; then
+  dev="${@: -1}"
+  if [[ -f "$ST/bridges.txt" ]]; then
+    grep -qxF -- "$dev" "$ST/bridges.txt"
+    exit $?
+  fi
+  [[ "$dev" == "vmbr0" ]] && exit 0 || exit 1
+fi
+exit 0
+MOCK
+
+write_mock pvesm <<'MOCK'
+#!/usr/bin/env bash
+HS="$(dirname "$(readlink -f "$0")")"
+MK="$(dirname "$HS")"
+ST="$MK/state"
+args="$*"
+case "$args" in
+  *"-content rootdir"*)
+    if [[ -f "$ST/pvesm-rootdir.txt" ]]; then
+      cat "$ST/pvesm-rootdir.txt"
+    else
+      cat <<'EOF'
+Name             Type     Status           Total            Used       Available        %
+local             dir     active        98497780        46610528        51887252   47.32%
+local-lvm     lvmthin     active       794820608               0       794820608    0.00%
+EOF
+    fi
+    ;;
+  *"-content vztmpl"*)
+    cat <<'EOF'
+Name             Type     Status           Total            Used       Available        %
+local             dir     active        98497780        46610528        51887252   47.32%
+EOF
+    ;;
+  status)
+    printf 'Name Type Status\nlocal dir active\n'
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+MOCK
+
+write_mock pveam <<'MOCK'
+#!/usr/bin/env bash
+HS="$(dirname "$(readlink -f "$0")")"
+MK="$(dirname "$HS")"
+ST="$MK/state"
+cmd="${1:-}"
+shift || true
+case "$cmd" in
+  available)
+    if [[ -f "$ST/pveam-available.txt" ]]; then
+      cat "$ST/pveam-available.txt"
+    else
+      cat <<'EOF'
+system  debian-12-standard_12.7-1_amd64.tar.zst
+system  debian-12-standard_12.9-1_amd64.tar.zst
+system  debian-13-standard_13.1-1_amd64.tar.zst
+EOF
+    fi
+    ;;
+  list)
+    store="${1:-local}"
+    if [[ -f "$ST/pveam-list-${store}.txt" ]]; then
+      cat "$ST/pveam-list-${store}.txt"
+    fi
+    ;;
+  download)
+    store="${1:-local}"
+    name="${2:-}"
+    printf '%s %s\n' "$store" "$name" >> "$ST/pveam-download.txt"
+    if [[ "${MOCK_FAIL_TEMPLATE:-0}" == "1" ]]; then
+      echo "mock: pveam download fehlgeschlagen" >&2
+      exit 1
+    fi
+    printf '%s:vztmpl/%s\n' "$store" "$name" >> "$ST/pveam-list-${store}.txt"
+    ;;
+  update)
+    exit 0
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+MOCK
+
+write_mock qm <<'MOCK'
+#!/usr/bin/env bash
+HS="$(dirname "$(readlink -f "$0")")"
+MK="$(dirname "$HS")"
+ST="$MK/state"
+cmd="${1:-}"
+id="${2:-}"
+case "$cmd" in
+  status)
+    if [[ -f "$ST/qm-list.txt" ]] && awk -v id="$id" '$1==id {f=1} END{exit !f}' "$ST/qm-list.txt"; then
+      echo "status: stopped"
+      exit 0
+    fi
+    echo "Configuration file 'nodes/pve/qemu-server/${id}.conf' does not exist" >&2
+    exit 2
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+MOCK
+
+write_mock pct <<'MOCK'
+#!/usr/bin/env bash
+HS="$(dirname "$(readlink -f "$0")")"
+MK="$(dirname "$HS")"
+ST="$MK/state"
+cmd="${1:-}"
+shift || true
+printf 'pct %s %s\n' "$cmd" "$*" >> "$ST/pct-calls.txt"
+
+list_row() {
+  awk -v id="$1" '$1==id {print; exit}' "$ST/pct-list.txt" 2>/dev/null || true
+}
+
+case "$cmd" in
+  status)
+    id="${1:-}"
+    row="$(list_row "$id")"
+    if [[ -z "$row" ]]; then
+      echo "Configuration file 'nodes/pve/lxc/${id}.conf' does not exist" >&2
+      exit 2
+    fi
+    st="$(printf '%s' "$row" | awk '{print $2}')"
+    printf 'status: %s\n' "${st:-running}"
+    ;;
+  config)
+    id="${1:-}"
+    row="$(list_row "$id")"
+    if [[ -z "$row" ]]; then
+      echo "Configuration file 'nodes/pve/lxc/${id}.conf' does not exist" >&2
+      exit 2
+    fi
+    name="$(printf '%s' "$row" | awk '{print $3}')"
+    [[ -n "$name" ]] || name="ct${id}"
+    printf 'hostname: %s\n' "$name"
+    if [[ -f "$ST/pct-net-${id}.txt" ]]; then
+      cat "$ST/pct-net-${id}.txt"
+    else
+      printf 'net0: name=eth0,bridge=vmbr0,ip=dhcp\n'
+    fi
+    ;;
+  create)
+    printf '%s\n' "$*" >> "$ST/pct-create-args.txt"
+    id="${1:-}"
+    if [[ "${MOCK_FAIL_CREATE:-0}" == "1" ]]; then
+      if [[ "${MOCK_CREATE_PARTIAL:-0}" == "1" ]]; then
+        printf '%s stopped  partial\n' "$id" >> "$ST/pct-list.txt"
+      fi
+      echo "mock: pct create fehlgeschlagen (simuliert)" >&2
+      exit 255
+    fi
+    hostname="ct"
+    net0=""
+    args=("$@")
+    i=1
+    while (( i < ${#args[@]} )); do
+      case "${args[$i]}" in
+        --hostname) hostname="${args[$((i+1))]:-ct}"; i=$((i+2)) ;;
+        --net0)     net0="${args[$((i+1))]:-}"; i=$((i+2)) ;;
+        *)          i=$((i+1)) ;;
+      esac
+    done
+    printf '%s running %s\n' "$id" "$hostname" >> "$ST/pct-list.txt"
+    printf 'net0: %s\n' "$net0" > "$ST/pct-net-${id}.txt"
+    ;;
+  push)
+    printf '%s\n' "$*" >> "$ST/pct-push.txt"
+    if [[ "${MOCK_FAIL_PUSH:-0}" == "1" ]]; then
+      echo "mock: pct push fehlgeschlagen" >&2
+      exit 1
+    fi
+    src="${2:-}"
+    dest="${3:-}"
+    case "$dest" in
+      /root/setup.env)      cp "$src" "$ST/pushed-setup.env" 2>/dev/null || true ;;
+      /root/inner-setup.sh) cp "$src" "$ST/pushed-inner.sh"  2>/dev/null || true ;;
+    esac
+    ;;
+  exec)
+    id="${1:-}"
+    shift || true
+    if [[ "${1:-}" == "--" ]]; then shift; fi
+    cmdline="$*"
+    printf '%s %s\n' "$id" "$cmdline" >> "$ST/pct-exec.txt"
+    case "$cmdline" in
+      *"hostname -I"*)
+        if [[ "${MOCK_NO_IP:-0}" != "1" ]]; then
+          echo "${MOCK_CT_IP:-10.0.0.150}"
+        fi
+        ;;
+      *"cat /root/setup.env"*)
+        cat "$ST/ct-setup-env.txt" 2>/dev/null || true
+        ;;
+      *"cat /root/DEVICE-SETUP.md"*)
+        printf '# SecondBrain - Geraete-Einrichtung\n\n(Mock DEVICE-SETUP)\n'
+        ;;
+      *"systemctl status"*|*"journalctl"*)
+        echo "mock: active (running)"
+        ;;
+      *"inner-setup.sh"*)
+        if [[ "${MOCK_FAIL_INNER:-0}" == "1" ]]; then
+          echo ">>> FEHLER: simuliertes Setup-Problem"
+          exit 1
+        fi
+        echo ">>> [1/9] Mock-Setup"
+        ;;
+      *)
+        exit 0
+        ;;
+    esac
+    ;;
+  start)
+    id="${1:-}"
+    printf '%s\n' "$id" >> "$ST/pct-start.txt"
+    if [[ -f "$ST/pct-list.txt" ]]; then
+      awk -v id="$id" '$1==id {$2="running"} {print}' "$ST/pct-list.txt" > "$ST/.pcttmp"
+      mv "$ST/.pcttmp" "$ST/pct-list.txt"
+    fi
+    ;;
+  list)
+    printf 'VMID       Status     Lock         Name\n'
+    cat "$ST/pct-list.txt" 2>/dev/null || true
+    ;;
+  destroy)
+    printf '%s %s\n' "${1:-}" "$*" >> "$ST/pct-destroy.txt"
+    id="${1:-}"
+    if [[ -f "$ST/pct-list.txt" ]]; then
+      awk -v id="$id" '$1!=id' "$ST/pct-list.txt" > "$ST/.pcttmp"
+      mv "$ST/.pcttmp" "$ST/pct-list.txt"
+    fi
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+MOCK
+
+write_mock curl <<'MOCK'
+#!/usr/bin/env bash
+HS="$(dirname "$(readlink -f "$0")")"
+MK="$(dirname "$HS")"
+ST="$MK/state"
+printf 'curl %s\n' "$*" >> "$ST/curl-calls.txt"
+out=""
+wfmt=""
+args=("$@")
+i=0
+while (( i < ${#args[@]} )); do
+  case "${args[$i]}" in
+    -o|--output)
+      out="${args[$((i+1))]:-}"
+      i=$((i+2))
+      ;;
+    -w|--write-out)
+      wfmt="${args[$((i+1))]:-}"
+      i=$((i+2))
+      ;;
+    --max-time|-H|--data-binary|-d|-u|--user)
+      i=$((i+2))
+      ;;
+    *)
+      i=$((i+1))
+      ;;
+  esac
+done
+if [[ -n "$wfmt" ]]; then
+  printf '%s' "${MOCK_WEB_CODE:-401}"
+  exit 0
+fi
+if [[ -n "$out" && "$out" != "/dev/null" ]]; then
+  if [[ "$*" == *"setup-inner.sh"* && -n "${MOCK_INNER_FETCH_FILE:-}" ]]; then
+    cp "$MOCK_INNER_FETCH_FILE" "$out"
+  else
+    : > "$out"
+  fi
+fi
+exit "${MOCK_CURL_RC:-0}"
+MOCK
+
+write_mock whiptail <<'MOCK'
+#!/usr/bin/env bash
+HS="$(dirname "$(readlink -f "$0")")"
+MK="$(dirname "$HS")"
+ST="$MK/state"
+printf '%s\n' "$*" >> "$ST/whiptail-calls.txt"
+mode=""
+text=""
+args=("$@")
+i=0
+while (( i < ${#args[@]} )); do
+  a="${args[$i]}"
+  case "$a" in
+    --backtitle|--title|--default-item|--ok-button|--cancel-button|--yes-button|--no-button|--separator)
+      i=$((i+2))
+      ;;
+    --inputbox|--passwordbox|--msgbox|--yesno|--menu)
+      mode="${a#--}"
+      i=$((i+1))
+      ;;
+    *)
+      if [[ -z "$text" ]]; then text="$a"; fi
+      i=$((i+1))
+      ;;
+  esac
+done
+ansfile="$ST/whiptail-answers.txt"
+pop_answer() {
+  if [[ ! -s "$ansfile" ]]; then
+    printf ''
+    return 0
+  fi
+  local a
+  a="$(sed -n '1p' "$ansfile")"
+  sed -i '1d' "$ansfile"
+  printf '%s' "$a"
+}
+case "$mode" in
+  msgbox)
+    printf '%s\n' "$text" >> "$ST/whiptail-msg.txt"
+    exit 0
+    ;;
+  yesno)
+    a="$(pop_answer)"
+    if [[ "${a:-no}" == "yes" ]]; then exit 0; else exit 1; fi
+    ;;
+  inputbox|passwordbox)
+    a="$(pop_answer)"
+    if [[ "$a" == "__CANCEL__" ]]; then exit 1; fi
+    # whiptail gibt das Ergebnis auf stderr aus (--output-fd Default stderr)
+    printf '%s' "$a" >&2
+    exit 0
+    ;;
+  menu)
+    a="$(pop_answer)"
+    if [[ "$a" == "__CANCEL__" ]]; then exit 1; fi
+    printf '%s' "$a" >&2
+    exit 0
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+MOCK
+
+#--- Zustand / Helfer --------------------------------------------------------
+reset_state() {
+  rm -rf "$STATE" "$SB"
+  mkdir -p "$STATE/logs" "$SB/root" "$SB/tmp"
+  : > "$STATE/pct-list.txt"
+  : > "$STATE/qm-list.txt"
+  : > "$STATE/pveam-list-local.txt"
+  : > "$STATE/whiptail-calls.txt"
+  echo vmbr0 > "$STATE/bridges.txt"
+  cat > "$STATE/pvesm-rootdir.txt" <<'EOF'
+Name             Type     Status           Total            Used       Available        %
+local             dir     active        98497780        46610528        51887252   47.32%
+local-lvm     lvmthin     active       794820608               0       794820608    0.00%
+EOF
+  cat > "$STATE/pveam-available.txt" <<'EOF'
+system  debian-12-standard_12.7-1_amd64.tar.zst
+system  debian-12-standard_12.9-1_amd64.tar.zst
+system  debian-12-standard_12.9-1_arm64.tar.zst
+system  debian-13-standard_13.1-1_amd64.tar.zst
+EOF
+  CASE_ENV=()
+  CASE_ARGS=()
+  CASE_NO_INNER=0
+  CASE_VIA_STDIN=0
+}
+
+run_outer() {
+  local extra_args=() script_src
+  if [[ "$CASE_NO_INNER" != "1" ]]; then
+    extra_args=(--inner-file "$INNER_SRC")
+  fi
+  if [[ "$CASE_VIA_STDIN" == "1" ]]; then
+    # Simuliert den One-Liner: bash -c "$(wget ...)" (ohne BASH_SOURCE)
+    script_src="$(cat "$OUTER")"
+    OUT="$(env -i PATH="$BIN" HOME="$SB/root" TMPDIR="$SB/tmp" \
+      SECONDBRAIN_LOG_DIR="$STATE/logs" MOCK_STATE="$STATE" MOCK_SB="$SB" \
+      ${CASE_ENV[@]+"${CASE_ENV[@]}"} \
+      bash -c "$script_src" secondbrain ${CASE_ARGS[@]+"${CASE_ARGS[@]}"} ${extra_args[@]+"${extra_args[@]}"} 2>&1)"
+  else
+    OUT="$(env -i PATH="$BIN" HOME="$SB/root" TMPDIR="$SB/tmp" \
+      SECONDBRAIN_LOG_DIR="$STATE/logs" MOCK_STATE="$STATE" MOCK_SB="$SB" \
+      ${CASE_ENV[@]+"${CASE_ENV[@]}"} \
+      bash "$OUTER" ${CASE_ARGS[@]+"${CASE_ARGS[@]}"} ${extra_args[@]+"${extra_args[@]}"} 2>&1)"
+  fi
+  RC=$?
+  printf '%s\n' "$OUT" > "$LOG"
+}
+
+run_outer_interactive() {
+  local cmd env_prefix
+  env_prefix="env -i PATH='$BIN' HOME='$SB/root' TMPDIR='$SB/tmp' TERM='xterm' SECONDBRAIN_LOG_DIR='$STATE/logs' MOCK_STATE='$STATE' MOCK_SB='$SB'"
+  if [[ ${#CASE_ENV[@]} -gt 0 ]]; then
+    env_prefix+=" ${CASE_ENV[*]}"
+  fi
+  cmd="$env_prefix bash '$OUTER' ${CASE_ARGS[*]:-}"
+  OUT="$(script -q -e -c "$cmd" /dev/null 2>&1 | tr -d '\r')"
+  RC=${PIPESTATUS[0]}
+  printf '%s\n' "$OUT" > "$LOG"
+}
+
+begin() {
+  CASE="$1"
+  echo
+  echo "== $CASE"
+}
+
+pass() { PASS=$((PASS+1)); printf '  ok   %s\n' "$1"; }
+fail() {
+  FAIL=$((FAIL+1))
+  FAILED_MSGS+="  FAIL [$CASE] $1"$'\n'
+  printf '  FAIL %s\n' "$1"
+}
+
+assert_rc() {
+  if [[ "$RC" -eq "$1" ]]; then pass "$2"; else fail "$2 (rc=$RC, erwartet $1)"; fi
+}
+assert_rc_nonzero() {
+  if [[ "$RC" -ne 0 ]]; then pass "$1"; else fail "$1 (rc=0)"; fi
+}
+assert_out_has() {
+  if printf '%s' "$OUT" | grep -qF -- "$1"; then pass "$2"; else fail "$2 (Ausgabe ohne: $1)"; fi
+}
+assert_out_lacks() {
+  if printf '%s' "$OUT" | grep -qF -- "$1"; then fail "$2 (Ausgabe enthaelt: $1)"; else pass "$2"; fi
+}
+assert_file_has() {
+  if [[ -f "$1" ]] && grep -qF -- "$2" "$1"; then pass "$3"; else fail "$3 (Datei $1 ohne: $2)"; fi
+}
+assert_file_lacks() {
+  if [[ -f "$1" ]] && grep -qF -- "$2" "$1"; then fail "$3 (Datei $1 enthaelt: $2)"; else pass "$3"; fi
+}
+assert_file_exists() {
+  if [[ -f "$1" ]]; then pass "$2"; else fail "$2 (Datei fehlt: $1)"; fi
+}
+assert_no_file() {
+  if [[ ! -e "$1" ]]; then pass "$2"; else fail "$2 (Datei existiert: $1)"; fi
+}
+assert_file_empty() {
+  if [[ ! -s "$1" ]]; then pass "$2"; else fail "$2 (Datei nicht leer: $1)"; fi
+}
+
+expect_fail() { # desc pattern env...
+  local desc="$1" pattern="$2"
+  shift 2
+  reset_state
+  CASE_ENV=("$@")
+  CASE_ARGS=(--non-interactive)
+  begin "Validierung: $desc"
+  run_outer
+  if [[ "$RC" -ne 0 ]] && printf '%s' "$OUT" | grep -qF -- "$pattern"; then
+    pass "abgelehnt (rc=$RC, Meldung passt)"
+  else
+    fail "erwartet rc!=0 + Meldung '$pattern' (rc=$RC)"
+  fi
+}
+
+# =============================================================================
+# Tests
+# =============================================================================
+
+begin "Statik: Syntax + kein Base64-Altblock"
+if bash -n "$OUTER" && bash -n "$INNER_SRC"; then pass "bash -n fuer beide Scripts"; else fail "bash -n"; fi
+if grep -q "INNER_SETUP_START" "$OUTER"; then fail "Base64-Altblock noch im Installer"; else pass "kein Base64-Altblock im Installer"; fi
+if grep -q "syncthing generate" "$INNER_SRC"; then pass "inner nutzt syncthing generate"; else fail "inner generate fehlt"; fi
+
+begin "CLI: --version / --help / unbekannte Option"
+reset_state
+CASE_ARGS=(--version)
+run_outer
+assert_rc 0 "Version rc=0"
+assert_out_has "Installer v3.0.0" "Version ausgegeben"
+reset_state
+CASE_ARGS=(--help)
+run_outer
+assert_rc 0 "Hilfe rc=0"
+assert_out_has "--update" "Hilfe nennt --update"
+assert_out_has "--non-interactive" "Hilfe nennt --non-interactive"
+assert_out_has "CT_STORAGE" "Hilfe nennt CT_STORAGE"
+reset_state
+CASE_ARGS=(--bogus)
+run_outer
+assert_rc 2 "Unbekannte Option rc=2"
+assert_out_has "Unbekannte Option" "Fehlermeldung bei unbekannter Option"
+
+begin "Non-interaktiv: statische IP, kompletter Create-Pfad"
+reset_state
+CASE_ENV=(CT_ID=150 CT_HOSTNAME=testbrain CT_BRIDGE=vmbr0 CT_IP=192.168.1.50/24
+  CT_GW=192.168.1.1 CT_NS=1.1.1.1 CT_STORAGE=local-lvm CT_DISK=16G CT_RAM=2048
+  CT_CORES=2 SYNC_USER=admin SYNC_PASS=supersecret)
+CASE_ARGS=(--non-interactive)
+run_outer
+assert_rc 0 "Create erfolgreich"
+assert_out_has "Fertig! Container 150 (testbrain)" "Abschlussmeldung"
+assert_out_has "http://10.0.0.150:8384" "Web-UI-URL"
+assert_out_has "User: admin" "Web-UI-User"
+assert_out_has "Web-UI erreichbar (HTTP 401)" "HTTP-Verifikation"
+assert_file_lacks "$STATE/pct-create-args.txt" "create 150" "pct create: kein doppeltes 'create'"
+assert_file_has "$STATE/pct-create-args.txt" "--onboot 1" "pct create: onboot=1"
+assert_file_has "$STATE/pct-create-args.txt" "--features nesting=1,keyctl=1" "pct create: features"
+assert_file_has "$STATE/pct-create-args.txt" "--unprivileged 1" "pct create: unprivileged"
+assert_file_has "$STATE/pct-create-args.txt" "--rootfs local-lvm:16" "pct create: rootfs ohne G-Einheit"
+assert_file_has "$STATE/pct-create-args.txt" "--memory 2048" "pct create: RAM"
+assert_file_has "$STATE/pct-create-args.txt" "--cores 2" "pct create: Cores"
+assert_file_has "$STATE/pct-create-args.txt" "--net0 name=eth0,bridge=vmbr0,ip=192.168.1.50/24,gw=192.168.1.1" "pct create: net0 statisch"
+assert_file_has "$STATE/pct-create-args.txt" "--nameserver 1.1.1.1" "pct create: Nameserver"
+assert_file_has "$STATE/pct-create-args.txt" "--start 1" "pct create: start=1"
+assert_file_has "$STATE/pct-create-args.txt" "--hostname testbrain" "pct create: Hostname"
+assert_file_has "$STATE/pct-create-args.txt" "local:vztmpl/debian-12-standard_12.9-1_amd64.tar.zst" "Template gewaehlt (Debian 12, neueste, amd64)"
+assert_file_lacks "$STATE/pct-create-args.txt" "--ssh-public-keys" "kein SSH-Key uebergeben"
+assert_file_has "$STATE/pveam-download.txt" "debian-12-standard_12.9-1_amd64.tar.zst" "Template heruntergeladen"
+assert_file_has "$STATE/pct-push.txt" "/root/inner-setup.sh" "inner-setup.sh gepusht"
+assert_file_has "$STATE/pct-push.txt" "/root/setup.env" "setup.env gepusht"
+assert_file_has "$STATE/pushed-setup.env" "SYNC_GUI_PASS=supersecret" "Passwort in setup.env"
+assert_file_has "$STATE/pct-exec.txt" "INNER_UPDATE=0" "inner mit INNER_UPDATE=0"
+assert_file_has "$STATE/pct-exec.txt" "INNER_CTID=150" "inner mit INNER_CTID=150"
+assert_file_has "$STATE/pct-exec.txt" "bash /root/inner-setup.sh" "inner ausgefuehrt"
+assert_file_has "$STATE/pct-exec.txt" "cat /root/DEVICE-SETUP.md" "DEVICE-SETUP angezeigt"
+assert_file_exists "$STATE/logs/secondbrain-setup-150.log" "Setup-Log auf Host"
+assert_no_file "$STATE/pct-destroy.txt" "kein pct destroy"
+assert_file_empty "$STATE/whiptail-calls.txt" "keine whiptail-Dialoge im non-interactive Modus"
+
+begin "Non-interaktiv: DHCP, SSH-Key, generiertes Passwort"
+reset_state
+printf 'ssh-ed25519 AAAAC3Nza test@host\n' > "$SB/id.pub"
+CASE_ENV=(CT_ID=151 CT_IP=dhcp CT_SSH_KEY="$SB/id.pub")
+CASE_ARGS=(--non-interactive)
+run_outer
+assert_rc 0 "Create erfolgreich"
+assert_file_has "$STATE/pct-create-args.txt" "--net0 name=eth0,bridge=vmbr0,ip=dhcp" "net0 DHCP"
+assert_file_lacks "$STATE/pct-create-args.txt" "--nameserver" "kein Nameserver bei DHCP"
+assert_file_has "$STATE/pct-create-args.txt" "--ssh-public-keys $SB/id.pub" "SSH-Key uebergeben"
+assert_out_has "generiert" "Passwort generiert gemeldet"
+if [[ -f "$STATE/pushed-setup.env" ]]; then
+  PW="$(sed -n 's/^SYNC_GUI_PASS=//p' "$STATE/pushed-setup.env" | head -n1)"
+  if [[ ${#PW} -eq 16 ]]; then pass "generiertes Passwort hat 16 Zeichen"; else fail "Passwortlaenge ${#PW} != 16"; fi
+else
+  fail "setup.env fehlt"
+fi
+
+begin "Storage-Auto: Thin-Pool vor dir/local"
+reset_state
+cat > "$STATE/pvesm-rootdir.txt" <<'EOF'
+Name             Type     Status           Total            Used       Available        %
+local             dir     active        98497780        46610528        51887252   47.32%
+local-lvm     lvmthin     active       794820608               0       794820608    0.00%
+tank          zfspool     active       500000000               0       500000000    0.00%
+daten             dir     active       500000000               0       500000000    0.00%
+EOF
+CASE_ENV=(CT_ID=152 CT_IP=dhcp SYNC_PASS=x)
+CASE_ARGS=(--non-interactive)
+run_outer
+assert_rc 0 "Create erfolgreich"
+assert_file_has "$STATE/pct-create-args.txt" "--rootfs local-lvm:16" "lvmthin bevorzugt"
+assert_file_has "$STATE/pct-create-args.txt" "--storage local-lvm" "Storage local-lvm"
+
+begin "Storage-Auto: dir (nicht local) vor local"
+reset_state
+cat > "$STATE/pvesm-rootdir.txt" <<'EOF'
+Name             Type     Status           Total            Used       Available        %
+local             dir     active        98497780        46610528        51887252   47.32%
+daten             dir     active       500000000               0       500000000    0.00%
+EOF
+CASE_ENV=(CT_ID=152 CT_IP=dhcp SYNC_PASS=x)
+CASE_ARGS=(--non-interactive)
+run_outer
+assert_rc 0 "Create erfolgreich"
+assert_file_has "$STATE/pct-create-args.txt" "--rootfs daten:16" "daten (dir) vor local bevorzugt"
+
+begin "Template: Fallback Debian 13 + Custom Disk"
+reset_state
+cat > "$STATE/pveam-available.txt" <<'EOF'
+system  debian-13-standard_13.1-1_amd64.tar.zst
+system  debian-13-standard_13.1-1_arm64.tar.zst
+EOF
+CASE_ENV=(CT_ID=153 CT_IP=dhcp SYNC_PASS=x CT_DISK=8G)
+CASE_ARGS=(--non-interactive)
+run_outer
+assert_rc 0 "Create erfolgreich"
+assert_file_has "$STATE/pct-create-args.txt" "local:vztmpl/debian-13-standard_13.1-1_amd64.tar.zst" "Debian-13-Fallback"
+assert_file_has "$STATE/pct-create-args.txt" "--rootfs local-lvm:8" "Disk 8G -> 8"
+
+begin "Template: vorhandenes Template wird nicht erneut geladen"
+reset_state
+printf 'local:vztmpl/debian-12-standard_12.9-1_amd64.tar.zst\n' > "$STATE/pveam-list-local.txt"
+CASE_ENV=(CT_ID=154 CT_IP=dhcp SYNC_PASS=x)
+CASE_ARGS=(--non-interactive)
+run_outer
+assert_rc 0 "Create erfolgreich"
+assert_no_file "$STATE/pveam-download.txt" "kein erneuter Download"
+
+# --- Validierung / Fehleingaben ---
+expect_fail "VMID nicht numerisch" "Container-ID darf nur Ziffern" CT_ID=abc CT_IP=dhcp SYNC_PASS=x
+expect_fail "VMID unter 100" "zwischen 100 und 999999999" CT_ID=42 CT_IP=dhcp SYNC_PASS=x
+
+reset_state
+printf '150 running obsidian\n' > "$STATE/pct-list.txt"
+CASE_ENV=(CT_ID=150 CT_IP=dhcp SYNC_PASS=x)
+CASE_ARGS=(--non-interactive)
+begin "Validierung: belegte Container-ID"
+run_outer
+assert_rc_nonzero "CT belegt -> Fehler"
+assert_out_has "existiert bereits" "Meldung existiert bereits"
+assert_out_has "--update" "Hinweis auf --update"
+
+reset_state
+printf '150\n' > "$STATE/qm-list.txt"
+CASE_ENV=(CT_ID=150 CT_IP=dhcp SYNC_PASS=x)
+CASE_ARGS=(--non-interactive)
+begin "Validierung: VMID durch VM belegt"
+run_outer
+assert_rc_nonzero "VM belegt -> Fehler"
+assert_out_has "durch eine VM belegt" "Meldung VM belegt"
+
+expect_fail "Disk 512M" "Disk-Groesse" CT_ID=150 CT_IP=dhcp SYNC_PASS=x CT_DISK=512M
+expect_fail "Disk 2G zu klein" "Disk-Groesse" CT_ID=150 CT_IP=dhcp SYNC_PASS=x CT_DISK=2G
+expect_fail "IP ohne CIDR" "CIDR-Notation" CT_ID=150 CT_IP=192.168.1.50 SYNC_PASS=x
+expect_fail "IP Oktett >255" "Ungueltige IP/CIDR" CT_ID=150 CT_IP=192.168.1.999/24 SYNC_PASS=x
+expect_fail "Gateway ungueltig" "Ungueltiges Gateway" CT_ID=150 CT_IP=192.168.1.50/24 CT_GW=foo SYNC_PASS=x
+expect_fail "RAM zu klein" "RAM muss" CT_ID=150 CT_IP=dhcp SYNC_PASS=x CT_RAM=100
+expect_fail "Cores 0" "CPU-Cores" CT_ID=150 CT_IP=dhcp SYNC_PASS=x CT_CORES=0
+expect_fail "SSH-Key fehlt" "SSH-Key-Datei" CT_ID=150 CT_IP=dhcp SYNC_PASS=x CT_SSH_KEY=/nonexistent/key.pub
+expect_fail "Storage unbekannt" "nicht aktiv" CT_ID=150 CT_IP=dhcp SYNC_PASS=x CT_STORAGE=ghost
+expect_fail "Sync-User ungueltig" "Web-UI-Benutzer" CT_ID=150 CT_IP=dhcp SYNC_PASS=x "SYNC_USER=bad user!"
+expect_fail "Bridge unbekannt" "existiert nicht" CT_ID=150 CT_IP=dhcp SYNC_PASS=x CT_BRIDGE=br999
+
+begin "Fehler: pct create schlaegt fehl (Teil-Container wird aufgeraeumt)"
+reset_state
+CASE_ENV=(CT_ID=150 CT_IP=dhcp SYNC_PASS=x MOCK_FAIL_CREATE=1 MOCK_CREATE_PARTIAL=1)
+CASE_ARGS=(--non-interactive)
+run_outer
+assert_rc_nonzero "Create-Fehler -> rc!=0"
+assert_out_has "pct create fehlgeschlagen" "Fehlermeldung pct create"
+assert_file_has "$STATE/pct-destroy.txt" "150" "Teil-Container destroyed"
+assert_no_file "$STATE/pct-push.txt" "nichts gepusht"
+
+begin "Fehler: pct push schlaegt fehl"
+reset_state
+CASE_ENV=(CT_ID=150 CT_IP=dhcp SYNC_PASS=x MOCK_FAIL_PUSH=1)
+CASE_ARGS=(--non-interactive)
+run_outer
+assert_rc_nonzero "Push-Fehler -> rc!=0"
+assert_out_has "Uebertragung nach /root/inner-setup.sh fehlgeschlagen" "Push-Fehlermeldung"
+assert_file_lacks "$STATE/pct-exec.txt" "inner-setup.sh" "inner nicht gestartet"
+
+begin "Fehler: inneres Setup schlaegt fehl (Diagnose)"
+reset_state
+CASE_ENV=(CT_ID=150 CT_IP=dhcp SYNC_PASS=x MOCK_FAIL_INNER=1)
+CASE_ARGS=(--non-interactive)
+run_outer
+assert_rc_nonzero "Inner-Fehler -> rc!=0"
+assert_out_has "Einrichtung im Container fehlgeschlagen" "Fehlermeldung inner"
+assert_out_has "simuliertes Setup-Problem" "Logauszug in Ausgabe"
+assert_file_has "$STATE/pct-exec.txt" "systemctl status syncthing@syncthing.service" "systemctl status abgefragt"
+assert_file_has "$STATE/pct-exec.txt" "journalctl -u syncthing@syncthing.service" "journalctl abgefragt"
+assert_file_has "$STATE/logs/secondbrain-setup-150.log" "simuliertes Setup-Problem" "Log auf Host gespeichert"
+
+begin "Template-Download-Fehler"
+reset_state
+CASE_ENV=(CT_ID=150 CT_IP=dhcp SYNC_PASS=x MOCK_FAIL_TEMPLATE=1)
+CASE_ARGS=(--non-interactive)
+run_outer
+assert_rc_nonzero "Template-Fehler -> rc!=0"
+assert_out_has "Template-Download fehlgeschlagen" "Fehlermeldung Template"
+
+# --- Update-Pfad ---
+begin "Update: CT_ID + --update (kein Create, setup.env bleibt)"
+reset_state
+printf '105 running obsidian\n' > "$STATE/pct-list.txt"
+printf 'SYNC_GUI_USER=admin\nSYNC_GUI_PASS=alt\n' > "$STATE/ct-setup-env.txt"
+CASE_ENV=(CT_ID=105)
+CASE_ARGS=(--update --non-interactive)
+run_outer
+assert_rc 0 "Update erfolgreich"
+assert_no_file "$STATE/pct-create-args.txt" "kein pct create"
+assert_file_has "$STATE/pct-push.txt" "/root/inner-setup.sh" "inner gepusht"
+assert_file_lacks "$STATE/pct-push.txt" "/root/setup.env" "setup.env nicht ueberschrieben"
+assert_no_file "$STATE/pushed-setup.env" "setup.env unveraendert"
+assert_file_has "$STATE/pct-exec.txt" "INNER_UPDATE=1" "inner mit INNER_UPDATE=1"
+assert_file_has "$STATE/pct-exec.txt" "INNER_CTID=105" "inner mit INNER_CTID=105"
+assert_file_has "$STATE/pct-exec.txt" "cat /root/DEVICE-SETUP.md" "DEVICE-SETUP angezeigt"
+assert_out_has "Update abgeschlossen: Container 105" "Abschlussmeldung Update"
+assert_out_has "User: admin" "bestehender Web-UI-User uebernommen"
+
+begin "Update: Positional --update 106, gestoppter Container wird gestartet"
+reset_state
+printf '106 stopped obsidian\n' > "$STATE/pct-list.txt"
+CASE_ENV=(MOCK_CT_IP=10.0.0.106)
+CASE_ARGS=(--update 106 --non-interactive)
+run_outer
+assert_rc 0 "Update erfolgreich"
+assert_file_has "$STATE/pct-start.txt" "106" "Container gestartet"
+assert_no_file "$STATE/pct-create-args.txt" "kein pct create"
+assert_file_has "$STATE/pct-exec.txt" "INNER_UPDATE=1" "Update-Modus"
+assert_out_has "Update abgeschlossen: Container 106" "Abschlussmeldung"
+
+begin "Update: nicht existierender Container"
+reset_state
+CASE_ENV=()
+CASE_ARGS=(--update 999 --non-interactive)
+run_outer
+assert_rc_nonzero "rc!=0"
+assert_out_has "existiert nicht" "Meldung existiert nicht"
+
+begin "Update: VMID ist VM, kein Container"
+reset_state
+printf '106\n' > "$STATE/qm-list.txt"
+CASE_ENV=()
+CASE_ARGS=(--update 106 --non-interactive)
+run_outer
+assert_rc_nonzero "rc!=0"
+assert_out_has "ist eine VM, kein Container" "VM-Meldung"
+
+begin "Update: ohne CT_ID non-interaktiv"
+reset_state
+CASE_ENV=()
+CASE_ARGS=(--update --non-interactive)
+run_outer
+assert_rc_nonzero "rc!=0"
+assert_out_has "CT_ID setzen" "Hinweis CT_ID"
+
+begin "Inner-Download-Fallback: One-Liner (bash -c), kaputte URL"
+reset_state
+CASE_NO_INNER=1
+CASE_VIA_STDIN=1
+CASE_ENV=(CT_ID=150 CT_IP=dhcp SYNC_PASS=x SECONDBRAIN_INNER_URL=http://invalid.invalid/setup-inner.sh)
+CASE_ARGS=(--non-interactive)
+run_outer
+assert_rc_nonzero "Download-Fehler -> rc!=0"
+assert_out_has "setup-inner.sh konnte nicht" "Fehlermeldung Download"
+
+begin "Inner-Download: One-Liner laedt setup-inner.sh per curl"
+reset_state
+CASE_NO_INNER=1
+CASE_VIA_STDIN=1
+CASE_ENV=(CT_ID=150 CT_IP=dhcp SYNC_PASS=x MOCK_INNER_FETCH_FILE="$INNER_SRC")
+CASE_ARGS=(--non-interactive)
+run_outer
+assert_rc 0 "Create ueber Download-Pfad"
+assert_file_has "$STATE/pushed-inner.sh" "SecondBrain - Einrichtung im LXC-Container" "heruntergeladenes inner gepusht"
+
+begin "Inner-Autodetection: Geschwisterdatei setup-inner.sh"
+reset_state
+CASE_NO_INNER=1
+CASE_ENV=(CT_ID=150 CT_IP=dhcp SYNC_PASS=x)
+CASE_ARGS=(--non-interactive)
+run_outer
+assert_rc 0 "Create mit Auto-Erkennung"
+assert_file_has "$STATE/pushed-inner.sh" "SecondBrain - Einrichtung im LXC-Container" "echtes setup-inner.sh gepusht"
+
+begin "Debug: --debug aktiviert Trace"
+reset_state
+CASE_ENV=(CT_ID=150 CT_IP=dhcp SYNC_PASS=x)
+CASE_ARGS=(--non-interactive --debug)
+run_outer
+assert_rc 0 "Create mit --debug"
+assert_out_has "+ " "Bash-Trace in Ausgabe"
+
+# --- Interaktive Fluesse (whiptail-Mock unter PTY) ---
+begin "Interaktiv: Create-Dialoge komplett"
+reset_state
+cat > "$STATE/whiptail-answers.txt" <<'EOF'
+150
+intbrain
+vmbr0
+dhcp
+local-lvm
+16G
+2048
+2
+
+syncthing
+geheimpass
+geheimpass
+yes
+EOF
+CASE_ARGS=()
+run_outer_interactive
+assert_rc 0 "Interactiv Create erfolgreich"
+assert_out_has "Fertig! Container 150 (intbrain)" "Abschlussmeldung"
+assert_file_has "$STATE/pct-create-args.txt" "--hostname intbrain" "Hostname uebernommen"
+assert_file_has "$STATE/pct-create-args.txt" "--rootfs local-lvm:16" "Storage aus Menue"
+assert_file_has "$STATE/pushed-setup.env" "SYNC_GUI_PASS=geheimpass" "Passwort uebernommen"
+assert_file_has "$STATE/whiptail-calls.txt" "Zusammenfassung" "Zusammenfassung angezeigt"
+assert_file_has "$STATE/whiptail-calls.txt" "--menu" "Storage-Menue genutzt"
+
+begin "Interaktiv: ungueltige VMID wird erneut abgefragt"
+reset_state
+cat > "$STATE/whiptail-answers.txt" <<'EOF'
+abc
+150
+intbrain
+vmbr0
+dhcp
+local-lvm
+16G
+2048
+2
+
+syncthing
+pw
+pw
+yes
+EOF
+CASE_ARGS=()
+run_outer_interactive
+assert_rc 0 "Create nach Korrektur erfolgreich"
+assert_file_has "$STATE/whiptail-msg.txt" "darf nur Ziffern" "Fehlermeldung als Dialog"
+assert_file_has "$STATE/pct-create-args.txt" "--hostname intbrain" "zweiter Versuch verwendet"
+
+begin "Interaktiv: Passwort-Wiederholung mit Fehlversuch"
+reset_state
+cat > "$STATE/whiptail-answers.txt" <<'EOF'
+150
+intbrain
+vmbr0
+dhcp
+local-lvm
+16G
+2048
+2
+
+syncthing
+pass1
+pass2
+pass3
+pass3
+yes
+EOF
+CASE_ARGS=()
+run_outer_interactive
+assert_rc 0 "Create trotz Fehleingabe erfolgreich"
+assert_file_has "$STATE/whiptail-msg.txt" "stimmen nicht ueberein" "Mismatch gemeldet"
+assert_file_has "$STATE/pushed-setup.env" "SYNC_GUI_PASS=pass3" "korrektes Passwort verwendet"
+
+begin "Interaktiv: Abbruch im ersten Dialog"
+reset_state
+printf '__CANCEL__\n' > "$STATE/whiptail-answers.txt"
+CASE_ARGS=()
+run_outer_interactive
+assert_rc 1 "Abbruch rc=1"
+assert_out_has "Abbruch durch Benutzer" "Abbruchmeldung"
+assert_no_file "$STATE/pct-create-args.txt" "nichts angelegt"
+
+begin "Interaktiv: existierender CT bietet Update an"
+reset_state
+printf '150 running obsidian\n' > "$STATE/pct-list.txt"
+cat > "$STATE/whiptail-answers.txt" <<'EOF'
+150
+yes
+EOF
+CASE_ARGS=()
+run_outer_interactive
+assert_rc 0 "Update statt Neuanlage"
+assert_no_file "$STATE/pct-create-args.txt" "kein pct create"
+assert_file_has "$STATE/pct-exec.txt" "INNER_UPDATE=1" "Update-Modus ausgefuehrt"
+assert_out_has "Update abgeschlossen: Container 150" "Update-Abschluss"
+
+begin "Interaktiv: --update mit Container-Menue"
+reset_state
+printf '105 running obsidian\n106 running arbeit\n' > "$STATE/pct-list.txt"
+cat > "$STATE/whiptail-answers.txt" <<'EOF'
+105
+yes
+EOF
+CASE_ARGS=(--update)
+run_outer_interactive
+assert_rc 0 "Update ueber Menue erfolgreich"
+assert_file_has "$STATE/whiptail-calls.txt" "Update: Container waehlen" "Auswahlmenue angezeigt"
+assert_file_has "$STATE/pct-exec.txt" "INNER_UPDATE=1" "Update-Modus"
+assert_out_has "Update abgeschlossen: Container 105" "Container 105 aktualisiert"
+
+# =============================================================================
+# Ergebnis
+# =============================================================================
+echo
+echo "============================================================"
+echo "  Ergebnis: $PASS bestanden, $FAIL fehlgeschlagen"
+echo "============================================================"
+if [[ "$FAIL" -gt 0 ]]; then
+  echo
+  echo "Fehlgeschlagen:"
+  printf '%s' "$FAILED_MSGS"
+  echo
+  echo "Letztes Log: $LOG"
+  if [[ "${HARNESS_KEEP:-0}" != "1" ]]; then
+    rm -rf "$MKROOT"
+  fi
+  exit 1
+fi
+exit 0

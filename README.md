@@ -15,7 +15,10 @@ dabei die "IDE", der LLM der "Programmierer", das Wiki die "Codebasis".
 
 ## Features
 
-- 🚀 **Ein Befehl-Install**: erstellt Container, installiert Syncthing, legt die Vault-Struktur an
+- 🚀 **Ein-Befehl-Install**: erstellt Container, installiert Syncthing, legt die Vault-Struktur an
+- 🔁 **Update-Modus (`--update`)**: bestehende Container aktualisieren, ohne Vault-Inhalte,
+  Syncthing-Zugangsdaten oder Folder-IDs anzutasten
+- 🤖 **Automatisierung**: `--non-interactive` mit Umgebungsvariablen, `--debug`, `--help`
 - 📁 **Zwei getrennte Vaults**: `work` und `private` – als getrennte Syncthing-Folder, sodass
   privater Inhalt nie auf Arbeitsgeräten landet (und umgekehrt)
 - 🔄 **Syncthing**: jeder Vault hat auf jedem Gerät eine lokale Kopie, offline nutzbar,
@@ -33,11 +36,11 @@ dabei die "IDE", der LLM der "Programmierer", das Wiki die "Codebasis".
 
 ```
 Proxmox VE Host
-└── LXC-Container "obsidian" (Debian 12, unprivileged, auf ZFS)
+└── LXC-Container "secondbrain" (Debian 12/13, unprivileged, Thin-Pool bevorzugt)
     ├── /srv/vaults/work/       ── Syncthing-Folder "work"
     ├── /srv/vaults/private/    ── Syncthing-Folder "private"
     ├── Syncthing (immer an, GUI auf http://<IP>:8384)
-    ├── Git-Auto-Commit-Cron (alle 2h je Vault)
+    ├── Git-Auto-Commit-Cron (alle 2h je Vault, als User syncthing)
     └── Proxmox VZDump-Backup (ZFS-Snapshot)
 
 Geräte (im LAN):
@@ -54,9 +57,11 @@ Geräte (im LAN):
 ## Voraussetzungen
 
 - **Proxmox VE** (7.x oder neuer), als Root per SSH erreichbar
-- **ZFS-Storage** empfohlen (für Snapshots) – falls nicht vorhanden, wählt das Script einen anderen Storage
-- Internetzugang auf dem Host (für Template-Download und Paketinstallation im Container)
-- Dein Proxmox-Host und deine Geräte im selben **LAN** (Zugriff von außen ist absichtlich nicht eingerichtet)
+- **Thin-Pool-Storage** (`lvmthin`, `zfspool`, `btrfs`) empfohlen – der Installer bevorzugt
+  Thin-Pools automatisch vor `dir`/`local` (Host-Root-Platte)
+- Internetzugang auf dem Host (für Template-Download; im Container für Pakete)
+- Dein Proxmox-Host und deine Geräte im selben **LAN** (Zugriff von außen ist absichtlich
+  nicht eingerichtet; Web-UI läuft ohne TLS auf Port 8384)
 
 ## Schnellstart
 
@@ -69,22 +74,94 @@ bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/SecondBra
 oder mit curl:
 
 ```bash
-bash -c "$(curl -sL https://raw.githubusercontent.com/HatchetMan111/SecondBrain-obsidian-llm-wiki-proxmox/main/install-obsidian-llm-wiki.sh)"
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/HatchetMan111/SecondBrain-obsidian-llm-wiki-proxmox/main/install-obsidian-llm-wiki.sh)"
 ```
 
-Das Script fragt die Parameter per Dialog ab (VMID, Hostname, IP, Storage, Disk, RAM,
-Cores, SSH-Key optional, Syncthing-Benutzer/-Passwort). Alle Werte haben sinnvolle
-Standardwerte – nur auf "Enter" zu drücken funktioniert.
+Das Script fragt die Parameter per whiptail-Dialog ab (VMID, Hostname, Bridge, IP,
+Storage, Disk, RAM, Cores, SSH-Key optional, Syncthing-Benutzer/-Passwort). Alle Werte
+haben sinnvolle Standardwerte – nur auf "Enter" zu drücken funktioniert. Eingaben werden
+sofort geprüft (ungültige Werte werden mit Hinweis erneut abgefragt), vor dem Anlegen
+zeigt der Installer eine Zusammenfassung zur Bestätigung.
+
+Der Installer lädt das eigentliche Container-Setup (`setup-inner.sh`) aus diesem Repo
+und überträgt es per `pct push` in den Container. Bei lokalen Starts aus einem Checkout
+wird die Geschwisterdatei `setup-inner.sh` verwendet.
+
+## Optionen & nicht-interaktiver Betrieb
+
+```
+install-obsidian-llm-wiki.sh [OPTIONEN]
+
+  (ohne Optionen)       Interaktive Installation per whiptail-Dialoge
+  --update [VMID]       Bestehenden Container aktualisieren (ohne VMID: Auswahlmenü
+                        bzw. CT_ID aus der Umgebung)
+  --non-interactive     Keine Dialoge; Werte aus Umgebungsvariablen/Defaults
+  --debug               Bash-Trace aktivieren (set -x)
+  --inner-file PFAD     Lokales setup-inner.sh verwenden (Entwicklung/Test)
+  -V, --version         Version anzeigen
+  -h, --help            Hilfe anzeigen
+```
+
+Umgebungsvariablen für `--non-interactive` (alle optional, mit Defaults):
+
+| Variable | Default | Bedeutung |
+|---|---|---|
+| `CT_ID` | nächste freie ID (`pvesh get /cluster/nextid`) | Container-ID (100–999999999) |
+| `CT_HOSTNAME` | `secondbrain` | Hostname (a–z, 0–9, Bindestrich) |
+| `CT_BRIDGE` | erkannte `vmbr*` (sonst `vmbr0`) | Netzwerk-Bridge |
+| `CT_IP` | `dhcp` | `dhcp` oder statische IP/CIDR, z. B. `192.168.1.50/24` |
+| `CT_GW` | leer | Gateway (nur bei statischer IP) |
+| `CT_NS` | `1.1.1.1` | Nameserver (nur bei statischer IP) |
+| `CT_STORAGE` | Thin-Pool bevorzugt | Storage mit `rootdir`-Content |
+| `CT_DISK` | `16G` | Disk-Größe, ganze GB zwischen 4 und 10000 |
+| `CT_RAM` | `2048` | RAM in MB (512–131072) |
+| `CT_CORES` | `2` | CPU-Cores (1–64) |
+| `CT_SSH_KEY` | leer | Pfad zum öffentlichen SSH-Key auf dem Host |
+| `SYNC_USER` | `syncthing` | Benutzername für das Syncthing-Web-UI |
+| `SYNC_PASS` | leer = zufällig generiert | Passwort fürs Syncthing-Web-UI |
+
+Beispiel (DHCP, Defaults, nächste freie VMID):
+
+```bash
+CT_ID=105 CT_IP=dhcp SYNC_PASS='MeinGeheimesPasswort' \
+  bash -c "$(curl -fsSL https://raw.githubusercontent.com/HatchetMan111/SecondBrain-obsidian-llm-wiki-proxmox/main/install-obsidian-llm-wiki.sh)" _ --non-interactive
+```
+
+> Das `_` nach dem `bash -c "…"` ist `$0` für die Subshell und dafür da, dass
+> `--non-interactive` / `--update` als Argumente an das Script durchgereicht werden.
+
+### Update eines bestehenden Containers
+
+Einfach den Installer erneut starten und bei der Container-ID die bestehende ID eingeben –
+der Installer bietet dann das Update an. Oder direkt:
+
+```bash
+bash -c "$(wget -qLO - https://raw.githubusercontent.com/HatchetMan111/SecondBrain-obsidian-llm-wiki-proxmox/main/install-obsidian-llm-wiki.sh)" _ --update 105
+```
+
+Nicht-interaktiv: `CT_ID=105 bash -c "…" _ --update --non-interactive`
+
+Was das Update macht:
+- überträgt das aktuelle `setup-inner.sh` und richtet Dienst, Rechte und Cronjobs neu ein
+- ergänzt **fehlende** Schema-Dateien (`AGENTS.md`, `CLAUDE.md`, `index.md`, `log.md`, …)
+- lässt bestehende Vault-Inhalte, `pending.md`, `.meta/ingested.txt` und Git-Historien unangetastet
+- lässt Syncthing-Zugangsdaten, Folder-Konfiguration (inkl. Folder-IDs) und `/root/setup.env` unverändert
+- erzeugt keinen Auto-Commit über ungespeicherte Nutzeränderungen (das übernimmt der 2h-Cron)
+- startet einen gestoppten Container vorher und schreibt `/root/DEVICE-SETUP.md` neu
 
 ## Was das Script Schritt für Schritt macht
 
-1. **Prüfungen**: läuft auf einem Proxmox-Host? als root?
-2. **Parameter**: whiptail-Dialoge mit Defaults
-3. **Template**: lädt das aktuelle `debian-12-standard`-Template automatisch
-4. **Container**: `pct create` – unprivilegiert, auf ZFS (oder gewähltem Storage)
-5. **Software**: installiert Syncthing, Git, curl, jq, cron im Container
-6. **Syncthing**: eigener Benutzer + systemd-Dienst, Web-UI mit Auth auf `0.0.0.0:8384`,
-   beide Folders `work`/`private` vorkonfiguriert (inkl. Staggered File Versioning)
+1. **Prüfungen**: läuft auf einem Proxmox-Host? als root? (prüft `pveversion`, `pct`, `pvesh`, `pvesm`, `pveam`, `qm`)
+2. **Parameter**: whiptail-Dialoge mit Defaults, Sofort-Validierung und Zusammenfassung
+3. **Template**: wählt das neueste passende `debian-12-standard` (Fallback: `debian-13-standard`) für die Host-Architektur und lädt es bei Bedarf in den `vztmpl`-Storage
+4. **Container**: `pct create` – unprivilegiert, `--onboot 1`, `--features nesting=1,keyctl=1`,
+   Thin-Pool-Storage bevorzugt, `--start 1`
+5. **Software im Container**: installiert `syncthing`, `git`, `jq`, `curl`, `apache2-utils`,
+   `cron`, `ca-certificates` (mit Retry für `apt-get update`)
+6. **Syncthing**: eigener Systembenutzer `syncthing`, systemd-Drop-in, Web-UI mit Auth auf
+   `0.0.0.0:8384` (Bcrypt-Hash wird auf `$2a$` normalisiert und der Login sofort verifiziert),
+   beide Folder `work`/`private` mit Staggered File Versioning (30 Tage) vorkonfiguriert,
+   IDs `work`/`private` (bestehende Folder werden anhand des Pfads erkannt und nicht dupliziert)
 7. **Vaults**: legt für `work` und `private` je die Karpathy-Struktur an:
    ```
    <vault>/
@@ -98,12 +175,15 @@ Standardwerte – nur auf "Enter" zu drücken funktioniert.
    ├── .meta/      ← interner Verarbeitungsstand (ingested.txt)
    └── .stignore   ← Syncthing: .git wird nicht synchronisiert
    ```
-8. **Inbox (Pending)**: `pending.md` je Vault + stündlicher Cron, der neue Quellen
-   aus `raw/` automatisch als To-do-Liste einträgt
-9. **Backups + Automation**: Git-Auto-Commit (alle 2h), optionale tägliche
-   autonome Wartung (Lint/Digest per KI-Agent-Cron, standardmäßig deaktiviert)
-10. **Abschluss**: zeigt Syncthing-URL, Zugangsdaten, Server-Device-ID, Folder-IDs und
-    eine vollständige Geräte-Anleitung (liegt im Container unter `/root/DEVICE-SETUP.md`,
+   Git-Initial-Commit läuft als User `syncthing` (konsistente Ownership).
+8. **Inbox (Pending)**: `pending.md` je Vault + stündlicher Cron (`track-pending.sh`, läuft als
+   `syncthing`), der neue Quellen aus `raw/` automatisch als To-do-Liste einträgt
+9. **Backups + Automation**: Git-Auto-Commit (alle 2h, als `syncthing`), optionale tägliche
+   autonome Wartung (Lint/Digest per KI-Agent-Cron, standardmäßig deaktiviert;
+   `/etc/secondbrain/` wird für `touch /etc/secondbrain/autonomous` angelegt)
+10. **Abschluss**: prüft die Web-UI vom Host aus (HTTP-Check), zeigt Syncthing-URL,
+    Zugangsdaten, Server-Device-ID, Folder-IDs und eine vollständige Geräte-Anleitung
+    (liegt im Container unter `/root/DEVICE-SETUP.md`, Rechte `600`,
     Abruf mit `pct pull <VMID> /root/DEVICE-SETUP.md .`)
 
 ## Nach der Installation – Geräte anbinden
@@ -118,6 +198,8 @@ Zum Abschluss zeigt das Script:
 - eine **Kurzfassung** mit den nächsten Schritten
 - die **vollständige Anleitung** (`/root/DEVICE-SETUP.md`, Abruf auch per
   `pct pull <VMID> /root/DEVICE-SETUP.md .`)
+
+Ein ohne Eingabe generiertes Web-UI-Passwort wird am Ende noch einmal deutlich angezeigt.
 
 ### Wie dein Vault auf deine Geräte kommt (die "geteilte Ordner"-Frage)
 
@@ -267,7 +349,8 @@ CAPTURE → INBOX → INGEST → PFLEGE
    Ingest bleibt bewusst **manuell** – Kuratieren und Ausrichten soll am Menschen
    hängen (wie von Karpathy empfohlen); nur die Wartung (Lint/Digest) ist
    automatisierbar. Der Cron erkennt automatisch, welcher Agent installiert ist
-   (opencode / claude / codex) und nutzt dessen Headless-Modus.
+   (opencode / claude / codex) und nutzt dessen Headless-Modus. Vom Agenten als
+   root erzeugte Dateien werden danach wieder auf `syncthing:syncthing` umgestellt.
 
 ## Obsidian & Agenten produktiv nutzen
 
@@ -280,6 +363,7 @@ CAPTURE → INBOX → INGEST → PFLEGE
 | Server-Device-ID | wird am Install-Ende ausgegeben, steht auch in `/root/DEVICE-SETUP.md` |
 | Vault-Ordner am Server | `/srv/vaults/work` und `/srv/vaults/private` |
 | In den Container | `pct enter <VMID>` (vom Proxmox-Host) |
+| Setup-Log auf dem Host | `/root/secondbrain-setup-<VMID>.log` |
 
 ### Obsidian: Vault öffnen (einmalig je Gerät)
 
@@ -330,9 +414,83 @@ Drei unabhängige Schichten:
 1. **Syncthing "Staggered File Versioning"** (30 Tage, aktiviert) – gelöschte/überschriebene
    Dateien sind im Syncthing-Web-UI wiederherstellbar.
 2. **Git-Auto-Commit** (alle 2h) je Vault – History ansehen mit
-   `git -C /srv/vaults/work log --oneline`.
+   `git -C /srv/vaults/work log --oneline`. Log: `/var/log/secondbrain-vault-git.log`.
 3. **Proxmox-Backup** (ZFS-Snapshot): Backup-Job unter *Datacenter → Backups* anlegen
    oder direkt `vzdump <VMID> --mode snapshot --compress zstd`.
+
+## Ressourcen-Empfehlung
+
+| Lastprofil | vCPU | RAM | Disk |
+|---|---|---|---|
+| leicht (nur wenige Quellen, kleines Wiki) | 1 | 1024 MB | 8 GB |
+| Standard (empfohlen, wie Default) | 2 | 2048 MB | 16 GB |
+| viele Quellen/PDFs + autonomer Agent | 2–4 | 4096 MB | 32 GB+ |
+
+Der Installer-Default ist 2 vCPU / 2048 MB / 16 GB (`--onboot 1`, unprivileged,
+`nesting=1,keyctl=1`). Der Disk-Bedarf wächst mit `raw/` (PDFs!), Git-Historie und
+Syncthing-Versionen.
+
+## Bekannte Stolpersteine
+
+- **Storage-Auswahl**: Der Installer bevorzugt `lvmthin` → `zfspool` → `btrfs` →
+  `dir` (nicht `local`) → `local`. `local` liegt auf der Host-Root-Platte und kann
+  diese füllen – in der Storage-Auswahl wird Typ und freier Platz angezeigt.
+- **Debian-Template**: Bevorzugt wird `debian-12-standard` (Syncthing 1.19, Config unter
+  `~/.config/syncthing`), Fallback `debian-13-standard` (Syncthing 1.29, Config unter
+  `~/.local/state/syncthing`). Der Installer ermittelt den aktiven Config-Pfad über
+  `syncthing serve --paths` und kommt mit beiden Varianten zurecht.
+- **Firewall/Netz**: Web-UI `8384/tcp`, Syncthing-Sync `22000/tcp` (und `22000/udp` für QUIC,
+  Discovery `21027/udp`). Ohne TLS ist die Web-UI nur für das LAN gedacht.
+- **Statische IP**: nur mit CIDR (`192.168.1.50/24`); Gateway/Nameserver werden separat
+  abgefragt. Bei DHCP werden Gateway/Nameserver nicht an `pct create` übergeben.
+- **SSH-Key**: Der Pfad muss auf dem **Proxmox-Host** existieren (wird per `pct create
+  --ssh-public-keys` gesetzt).
+- **Unprivileged LXC**: Container läuft unprivilegiert; `/srv/vaults` gehört dem
+  Systembenutzer `syncthing`. Git-Commits und Pending-Cron laufen aus Ownership-Gründen
+  als `syncthing`, die optionale Wartung als root mit anschließendem `chown`.
+
+## Tests & Entwicklung
+
+Zwei Mock-Harnesses testen die Scripts ohne echten Proxmox-Host:
+
+```bash
+bash harness/run.sh        # Outer-Installer (Mocks für pct/pvesm/pveam/whiptail/curl/ip)
+bash harness/inner-run.sh  # Container-Setup in Sandbox (gemockte Syncthing-REST-API u. a.)
+```
+
+`harness/run.sh` deckt CLI/Flags, Validierung, Storage-/Template-Auswahl, Create- und
+Update-Pfade, Fehlerfälle und die interaktiven whiptail-Dialoge (unter PTY) ab.
+`harness/inner-run.sh` prüft Erstinstallation, Update-Idempotenz, GUI-Login (Bcrypt `$2a$`),
+Folder-API, Scaffolding, Cron-Dateien und `DEVICE-SETUP.md`.
+
+ShellCheck (`.github/workflows/shellcheck.yml`) prüft `install-obsidian-llm-wiki.sh`,
+`setup-inner.sh` und die Harness-Scripts bei jedem Push.
+
+## Änderungen in v3.0.0 (Bug- & UI-Fixes)
+
+- Eingebettetes Base64-Setup entfernt → separates, lesbares `setup-inner.sh` (der alte
+  sichtbare `INNER_BLOCK` war veraltet gegenüber dem Base64-Block)
+- `pct create`: `--onboot 1` und `--features nesting=1,keyctl=1` ergänzt; kein doppeltes
+  `create`-Argument mehr; Fehlerpfad räumt nur tatsächlich angelegte Teil-Container auf
+- Storage-Auswahl: Thin-Pools vor `dir`/`local`; Menü mit Typ und freiem Platz;
+  kein stilles Ausweichen auf die Host-Root-Platte
+- Disk-Größen-Parsing: `512M`/`2G` werden sauber abgelehnt statt zu 512/2 GB zu werden
+- Template: architektur-abhängig, Debian 12 bevorzugt, 13 als Fallback, vorhandene
+  Templates werden erkannt
+- Syncthing-Folder per REST: JSON korrigiert (Versioning-Params als Strings, gültige
+  jq-Keys, `label`-Variable umbenannt) – vorher schlug die Folder-Anlage fehl
+- Web-UI-Login: Bcrypt-Hash-Normalisierung `$2y$`→`$2a$` + sofortige Verifikation
+- Debian-13/Syncthing-1.29-Kompatibilität: Config-Pfad wird dynamisch ermittelt
+- Update-Modus (`--update`) mit Idempotenz: keine Überschreibung von Vault-Inhalten,
+  Zugangsdaten oder Folder-IDs; Git-Init committet nur neue Repos
+- Cronjobs für Git-Commit und Pending-Inbox laufen als User `syncthing` (keine
+  Ownership-Konflikte); `/etc/secondbrain` wird angelegt
+- Nicht-interaktiver Modus, `--debug`, `--help`, ERR-Trap mit Phase/Zeile/Befehl,
+  Logfile auf dem Host und Diagnose bei Fehlern
+- UI: mehrzeilige Dialogtexte (echte Zeilenumbrüche), Sofort-Validierung mit
+  erneuter Abfrage statt Abbruch, Passwort-Wiederholung, Storage-Menü,
+  Zusammenfassung vor dem Anlegen, generiertes Passwort am Ende sichtbar
+- DEVICE-SETUP.md mit Update-Hinweis, Rechte `600`, enthält CT-ID und IP
 
 ## Lizenz & Danksagungen
 
