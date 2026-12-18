@@ -595,6 +595,7 @@ assert_file_has "$STATE/systemctl-calls.txt" "enable syncthing@syncthing.service
 assert_file_has "$STATE/systemctl-calls.txt" "restart syncthing@syncthing.service" "Dienst gestartet"
 assert_file_has "$STATE/timedatectl-calls.txt" "set-timezone Europe/Berlin" "timedatectl set-timezone"
 assert_file_has "$STATE/timezone.txt" "Europe/Berlin" "Zeitzone gespeichert"
+assert_file_has "$SB/etc/timezone" "Europe/Berlin" "/etc/timezone mitgeschrieben"
 assert_file_has "$STATE/systemctl-calls.txt" "restart cron" "Cron nach Zeitzone neu gestartet"
 assert_file_has "$SB/root/DEVICE-SETUP.md" "- Zeitzone:         \`Europe/Berlin\`" "DEVICE-SETUP: Zeitzone"
 assert_file_exists "$SB/usr/local/bin/secondbrain-ctl" "secondbrain-ctl installiert"

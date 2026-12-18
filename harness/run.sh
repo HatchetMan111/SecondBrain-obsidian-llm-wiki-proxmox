@@ -334,7 +334,7 @@ case "$cmd" in
         if [[ "${MOCK_NO_CTL_HELPER:-0}" == "1" ]]; then exit 1; fi
         exit 0
         ;;
-      "secondbrain-ctl status"|"secondbrain-ctl doctor")
+      *"/usr/local/bin/secondbrain-ctl status"|*"/usr/local/bin/secondbrain-ctl doctor")
         if [[ -f "$ST/secondbrain-ctl.out" ]]; then
           cat "$ST/secondbrain-ctl.out"
         else
@@ -849,12 +849,12 @@ run_cli() {
 run_cli status
 assert_rc 0 "secondbrain status rc=0"
 assert_out_has "SecondBrain Status (status)" "Ausgabe des Container-Helfers"
-assert_file_has "$STATE/pct-exec.txt" "150 secondbrain-ctl status" "pct exec secondbrain-ctl status"
+assert_file_has "$STATE/pct-exec.txt" "150 /usr/local/bin/secondbrain-ctl status" "pct exec secondbrain-ctl status (absoluter Pfad)"
 
 : > "$STATE/pct-exec.txt"
 run_cli doctor 150
 assert_rc 0 "secondbrain doctor 150 rc=0"
-assert_file_has "$STATE/pct-exec.txt" "150 secondbrain-ctl doctor" "pct exec secondbrain-ctl doctor"
+assert_file_has "$STATE/pct-exec.txt" "150 /usr/local/bin/secondbrain-ctl doctor" "pct exec secondbrain-ctl doctor (absoluter Pfad)"
 
 : > "$STATE/pct-exec.txt"
 run_cli status 150
@@ -886,7 +886,7 @@ assert_out_has "VMID 150" "Kandidat 150 gelistet"
 assert_out_has "VMID 151" "Kandidat 151 gelistet"
 run_cli status 151
 assert_rc 0 "explizite VMID bei Mehrdeutigkeit"
-assert_file_has "$STATE/pct-exec.txt" "151 secondbrain-ctl status" "VMID 151 verwendet"
+assert_file_has "$STATE/pct-exec.txt" "151 /usr/local/bin/secondbrain-ctl status" "VMID 151 verwendet"
 
 reset_state
 printf '150 stopped secondbrain\n' > "$STATE/pct-list.txt"

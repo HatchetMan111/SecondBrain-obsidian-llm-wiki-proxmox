@@ -86,8 +86,9 @@ if [ -n "$INNER_TIMEZONE" ]; then
     fi
     if [ "$tz_ok" != "1" ]; then
       ln -sf "/usr/share/zoneinfo/$INNER_TIMEZONE" /etc/localtime
-      printf '%s\n' "$INNER_TIMEZONE" > /etc/timezone
     fi
+    # /etc/timezone (Debian-Konvention) immer mitfuehren
+    printf '%s\n' "$INNER_TIMEZONE" > /etc/timezone
     systemctl restart cron >/dev/null 2>&1 || true
   else
     log "WARNUNG: Zeitzone '$INNER_TIMEZONE' nicht gefunden - Zeitzone bleibt unveraendert."

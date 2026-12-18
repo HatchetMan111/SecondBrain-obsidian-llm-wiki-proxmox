@@ -91,7 +91,7 @@ run_ctl() {
     printf '       Tipp: Installer mit --update %s erneut ausfuehren.\n' "$vm"
     return 1
   fi
-  pct exec "$vm" -- secondbrain-ctl "$cmd"
+  pct exec "$vm" -- /usr/local/bin/secondbrain-ctl "$cmd"
 }
 
 main() {
