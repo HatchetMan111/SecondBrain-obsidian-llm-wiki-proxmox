@@ -43,7 +43,7 @@ find_secondbrain_cts() {
   if [ -d "$dir" ]; then
     for f in "$dir"/*.conf; do
       [ -e "$f" ] || continue
-      if grep -q '^description:.*SecondBrain' "$f" 2>/dev/null; then
+      if grep -qE '^(description:|#[[:space:]]*).*SecondBrain' "$f" 2>/dev/null; then
         id="$(basename "$f" .conf)"
         printf '%s\n' "$id"
       fi
