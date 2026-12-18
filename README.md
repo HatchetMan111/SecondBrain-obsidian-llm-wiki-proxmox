@@ -19,6 +19,10 @@ dabei die "IDE", der LLM der "Programmierer", das Wiki die "Codebasis".
 - 🔁 **Update-Modus (`--update`)**: bestehende Container aktualisieren, ohne Vault-Inhalte,
   Syncthing-Zugangsdaten oder Folder-IDs anzutasten
 - 🤖 **Automatisierung**: `--non-interactive` mit Umgebungsvariablen, `--debug`, `--help`
+- 🩺 **Status-Check**: Host-CLI `secondbrain status [VMID]` / `secondbrain doctor [VMID]`
+  (automatische Container-Erkennung, Exit-Code für Scripts/Monitoring)
+- 🕒 **Zeitzone vom Host**: der Container übernimmt die Zeitzone des Proxmox-Hosts
+  (per `CT_TIMEZONE` überschreibbar) – Git-, Pending- und Log-Zeitstempel passen
 - 📁 **Zwei getrennte Vaults**: `work` und `private` – als getrennte Syncthing-Folder, sodass
   privater Inhalt nie auf Arbeitsgeräten landet (und umgekehrt)
 - 🔄 **Syncthing**: jeder Vault hat auf jedem Gerät eine lokale Kopie, offline nutzbar,
@@ -41,6 +45,7 @@ Proxmox VE Host
     ├── /srv/vaults/private/    ── Syncthing-Folder "private"
     ├── Syncthing (immer an, GUI auf http://<IP>:8384)
     ├── Git-Auto-Commit-Cron (alle 2h je Vault, als User syncthing)
+    ├── secondbrain-ctl        (Status/Doctor im Container)
     └── Proxmox VZDump-Backup (ZFS-Snapshot)
 
 Geräte (im LAN):
@@ -81,7 +86,10 @@ Das Script fragt die Parameter per whiptail-Dialog ab (VMID, Hostname, Bridge, I
 Storage, Disk, RAM, Cores, SSH-Key optional, Syncthing-Benutzer/-Passwort). Alle Werte
 haben sinnvolle Standardwerte – nur auf "Enter" zu drücken funktioniert. Eingaben werden
 sofort geprüft (ungültige Werte werden mit Hinweis erneut abgefragt), vor dem Anlegen
-zeigt der Installer eine Zusammenfassung zur Bestätigung.
+zeigt der Installer eine Zusammenfassung zur Bestätigung. Die Zeitzone wird automatisch
+vom Host übernommen. Ist die angefragte Disk größer als der freie Platz des gewählten
+Storages, warnt der Installer (Thin-Provisioning) und fragt nach: „Nein“ führt zurück
+zur Storage-/Disk-Auswahl.
 
 Der Installer lädt das eigentliche Container-Setup (`setup-inner.sh`) aus diesem Repo
 und überträgt es per `pct push` in den Container. Bei lokalen Starts aus einem Checkout
@@ -114,6 +122,7 @@ Umgebungsvariablen für `--non-interactive` (alle optional, mit Defaults):
 | `CT_NS` | `1.1.1.1` | Nameserver (nur bei statischer IP) |
 | `CT_STORAGE` | Thin-Pool bevorzugt | Storage mit `rootdir`-Content |
 | `CT_DISK` | `16G` | Disk-Größe, ganze GB zwischen 4 und 10000 |
+| `CT_TIMEZONE` | Zeitzone des Hosts (Fallback `Europe/Berlin`) | Zeitzone im Container, z. B. `Europe/Berlin` |
 | `CT_RAM` | `2048` | RAM in MB (512–131072) |
 | `CT_CORES` | `2` | CPU-Cores (1–64) |
 | `CT_SSH_KEY` | leer | Pfad zum öffentlichen SSH-Key auf dem Host |
@@ -148,16 +157,42 @@ Was das Update macht:
 - lässt Syncthing-Zugangsdaten, Folder-Konfiguration (inkl. Folder-IDs) und `/root/setup.env` unverändert
 - erzeugt keinen Auto-Commit über ungespeicherte Nutzeränderungen (das übernimmt der 2h-Cron)
 - startet einen gestoppten Container vorher und schreibt `/root/DEVICE-SETUP.md` neu
+- setzt die Zeitzone erneut (vom Host bzw. `CT_TIMEZONE`) und aktualisiert
+  `/usr/local/bin/secondbrain-ctl` sowie die Host-CLI `/usr/local/bin/secondbrain`
+
+## Status prüfen (`secondbrain`)
+
+Der Installer legt auf dem Proxmox-Host `/usr/local/bin/secondbrain` ab (bei Create und
+Update; eine fremde Datei gleichen Namens wird vorher nach `secondbrain.bak` gesichert):
+
+```bash
+secondbrain status [VMID]    # kompakter Gesundheitscheck
+secondbrain doctor [VMID]    # ausführlich mit Größen, Git-Stand, Pending-Anzahl
+```
+
+- Ohne VMID wird der SecondBrain-Container automatisch erkannt
+  (`pct config` Description enthält „SecondBrain“); bei mehreren Treffern listet die CLI
+  die Kandidaten und bittet um die VMID.
+- Der eigentliche Check läuft im Container über `/usr/local/bin/secondbrain-ctl`:
+  Dienste (`syncthing@syncthing`, `cron`), Syncthing-API/Version/Device-ID, Web-UI-Login
+  mit den Zugangsdaten aus `/root/setup.env`, Folder `work`/`private` inkl. Sync-Status
+  und Fehlern, Automation-Dateien (Cron, Git-Auto-Commit, Pending-Inbox), Speicher sowie
+  Vault-/Git-/Pending-Status.
+- Ausgabe mit `[ OK ]`, `[WARN]`, `[FAIL]`; Exit-Code `0` = kein FAIL, `1` = mindestens
+  ein FAIL (z. B. Dienst gestoppt) – nutzbar für Scripts/Monitoring.
+- Ist der Helfer im Container noch nicht vorhanden (alte Installation), hilft ein
+  Installer-Lauf mit `--update <VMID>`.
 
 ## Was das Script Schritt für Schritt macht
 
-1. **Prüfungen**: läuft auf einem Proxmox-Host? als root? (prüft `pveversion`, `pct`, `pvesh`, `pvesm`, `pveam`, `qm`)
-2. **Parameter**: whiptail-Dialoge mit Defaults, Sofort-Validierung und Zusammenfassung
+1. **Prüfungen**: läuft auf einem Proxmox-Host? als root? (prüft `pveversion`, `pct`, `pvesh`, `pvesm`, `pveam`, `qm`); ermittelt die Host-Zeitzone (`timedatectl`, Fallback `/etc/timezone`, überschreibbar per `CT_TIMEZONE`)
+2. **Parameter**: whiptail-Dialoge mit Defaults, Sofort-Validierung, Speicherwarnung bei zu großer Disk (Nein = zurück zur Auswahl) und Zusammenfassung mit Zeitzone
 3. **Template**: wählt das neueste passende `debian-12-standard` (Fallback: `debian-13-standard`) für die Host-Architektur und lädt es bei Bedarf in den `vztmpl`-Storage
 4. **Container**: `pct create` – unprivilegiert, `--onboot 1`, `--features nesting=1,keyctl=1`,
    Thin-Pool-Storage bevorzugt, `--start 1`
 5. **Software im Container**: installiert `syncthing`, `git`, `jq`, `curl`, `cron`,
-   `ca-certificates` (mit Retry für `apt-get update`)
+   `ca-certificates` (mit Retry für `apt-get update`) und setzt die Zeitzone
+   (`timedatectl set-timezone`, Fallback `/usr/share/zoneinfo`-Symlink + `/etc/timezone`)
 6. **Syncthing**: eigener Systembenutzer `syncthing`, systemd-Drop-in, Web-UI mit Auth auf
    `0.0.0.0:8384` (Passwort wird über die Syncthing-Config-API gesetzt – Syncthing hasht es
    selbst – und der Login sofort per Basic-Auth-Check gegen `GET /` verifiziert),
@@ -182,8 +217,9 @@ Was das Update macht:
 9. **Backups + Automation**: Git-Auto-Commit (alle 2h, als `syncthing`), optionale tägliche
    autonome Wartung (Lint/Digest per KI-Agent-Cron, standardmäßig deaktiviert;
    `/etc/secondbrain/` wird für `touch /etc/secondbrain/autonomous` angelegt)
-10. **Abschluss**: prüft die Web-UI vom Host aus (HTTP-Check), zeigt Syncthing-URL,
-    Zugangsdaten, Server-Device-ID, Folder-IDs und eine vollständige Geräte-Anleitung
+10. **Abschluss**: installiert die Host-CLI `/usr/local/bin/secondbrain`, prüft die Web-UI
+    vom Host aus (HTTP-Check), zeigt Syncthing-URL, Zugangsdaten, Server-Device-ID,
+    Folder-IDs und eine vollständige Geräte-Anleitung
     (liegt im Container unter `/root/DEVICE-SETUP.md`, Rechte `600`,
     Abruf mit `pct pull <VMID> /root/DEVICE-SETUP.md .`)
 
@@ -436,6 +472,13 @@ Syncthing-Versionen.
 - **Storage-Auswahl**: Der Installer bevorzugt `lvmthin` → `zfspool` → `btrfs` →
   `dir` (nicht `local`) → `local`. `local` liegt auf der Host-Root-Platte und kann
   diese füllen – in der Storage-Auswahl wird Typ und freier Platz angezeigt.
+- **Wenig Speicherplatz**: Ist die Disk größer als der freie Platz des Storages, zeigt
+  der Installer eine Warnung mit Bestätigung (Thin-Provisioning kann funktionieren, der
+  Container kann aber bei vollem Storage stoppen). Im nicht-interaktiven Modus erscheint
+  die Warnung ohne Rückfrage; die Zusammenfassung enthält den Hinweis ebenfalls.
+- **Zeitzone**: Der Container erhält die Zeitzone des Hosts (Fallback `Europe/Berlin`),
+  z. B. `CT_TIMEZONE=Europe/Berlin`. Ungültige Werte werden abgelehnt; eine unbekannte
+  Zone im Container führt nur zu einer Warnung.
 - **Debian-Template**: Bevorzugt wird `debian-12-standard` (Syncthing 1.19, Config unter
   `~/.config/syncthing`), Fallback `debian-13-standard` (Syncthing 1.29, Config unter
   `~/.local/state/syncthing`). Der Installer ermittelt den aktiven Config-Pfad über
@@ -462,10 +505,33 @@ bash harness/inner-run.sh  # Container-Setup in Sandbox (gemockte Syncthing-REST
 `harness/run.sh` deckt CLI/Flags, Validierung, Storage-/Template-Auswahl, Create- und
 Update-Pfade, Fehlerfälle und die interaktiven whiptail-Dialoge (unter PTY) ab.
 `harness/inner-run.sh` prüft Erstinstallation, Update-Idempotenz, GUI-Login (Bcrypt `$2a$`),
-Folder-API, Scaffolding, Cron-Dateien und `DEVICE-SETUP.md`.
+Folder-API, Scaffolding, Cron-Dateien, Zeitzone, `secondbrain-ctl` (gesund + Fehlerfall)
+und `DEVICE-SETUP.md`. Zusätzlich deckt `harness/run.sh` Zeitzone, Speicherwarnung
+(interaktiv/non-interaktiv) und die Host-CLI `secondbrain` (Auto-Erkennung, Mehrdeutigkeit,
+gestoppter Container, Exit-Codes) ab.
 
 ShellCheck (`.github/workflows/shellcheck.yml`) prüft `install-obsidian-llm-wiki.sh`,
-`setup-inner.sh` und die Harness-Scripts bei jedem Push.
+`setup-inner.sh`, `secondbrain-cli.sh` und die Harness-Scripts bei jedem Push.
+
+## Änderungen in v3.1.0 (Komfort & Diagnose)
+
+- **Host-CLI `secondbrain`** (`secondbrain-cli.sh` → `/usr/local/bin/secondbrain`):
+  `secondbrain status [VMID]` und `secondbrain doctor [VMID]` mit automatischer
+  Container-Erkennung über die `pct`-Description; fremde Dateien gleichen Namens werden
+  nach `secondbrain.bak` gesichert; bei fehlendem Helfer Hinweis auf `--update`
+- **Container-Helfer `secondbrain-ctl`** (von `setup-inner.sh` geschrieben): Dienste,
+  Syncthing-API/Version/Device-ID, Web-UI-Login, Folder-Status inkl. Fehler,
+  Automation-Dateien, Speicher, Vault-/Git-/Pending-Status; `[ OK ]`/`[WARN]`/`[FAIL]`
+  und Exit-Code 1 bei mindestens einem FAIL
+- **Zeitzone vom Host**: `timedatectl`-Abfrage (Fallback `/etc/timezone`), optional
+  `CT_TIMEZONE`; im Container per `timedatectl set-timezone` bzw. Symlink-Fallback,
+  Cron-Neustart, Warnung bei unbekannter Zone; Update setzt sie erneut; DEVICE-SETUP
+  und Zusammenfassung zeigen die Zeitzone
+- **Speicherwarnung**: wenn die angefragte Disk größer als der freie Storage-Platz ist,
+  interaktive Warnung mit Bestätigung („Nein“ → zurück zur Storage-/Disk-Auswahl),
+  non-interaktiv `[WARN]` + Hinweis in der Zusammenfassung (Thin-Provisioning)
+- **Hilfe/Doku**: `--help` nennt `CT_TIMEZONE` und die Status-Befehle; ShellCheck-Workflow
+  prüft `secondbrain-cli.sh`; Harnesses auf 219 (Outer) und 128 (Inner) Prüfungen erweitert
 
 ## Änderungen in v3.0.1 (Bug- & UI-Fixes)
 

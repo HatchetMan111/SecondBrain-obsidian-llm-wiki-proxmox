@@ -14,11 +14,12 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y shellcheck
 
       - name: ShellCheck ausfuehren
-        run: shellcheck -S warning install-obsidian-llm-wiki.sh setup-inner.sh harness/run.sh harness/inner-run.sh
+        run: shellcheck -S warning install-obsidian-llm-wiki.sh setup-inner.sh secondbrain-cli.sh harness/run.sh harness/inner-run.sh
 
       - name: Syntaxcheck
         run: |
           bash -n install-obsidian-llm-wiki.sh
           bash -n setup-inner.sh
+          bash -n secondbrain-cli.sh
           bash -n harness/run.sh
           bash -n harness/inner-run.sh

@@ -113,6 +113,18 @@ fi
 exit 0
 MOCK
 
+write_mock timedatectl <<'MOCK'
+#!/usr/bin/env bash
+HS="$(dirname "$(readlink -f "$0")")"
+MK="$(dirname "$HS")"
+ST="$MK/state"
+printf 'timedatectl %s\n' "$*" >> "$ST/timedatectl-calls.txt"
+case "${1:-}" in
+  show) echo "${MOCK_HOST_TZ:-Europe/Berlin}" ;;
+  *) printf '               Time zone: %s\n' "${MOCK_HOST_TZ:-Europe/Berlin}" ;;
+esac
+MOCK
+
 write_mock pvesm <<'MOCK'
 #!/usr/bin/env bash
 HS="$(dirname "$(readlink -f "$0")")"
@@ -246,6 +258,9 @@ case "$cmd" in
     name="$(printf '%s' "$row" | awk '{print $3}')"
     [[ -n "$name" ]] || name="ct${id}"
     printf 'hostname: %s\n' "$name"
+    if [[ -f "$ST/pct-desc-${id}.txt" ]]; then
+      printf 'description: %s\n' "$(cat "$ST/pct-desc-${id}.txt")"
+    fi
     if [[ -f "$ST/pct-net-${id}.txt" ]]; then
       cat "$ST/pct-net-${id}.txt"
     else
@@ -264,17 +279,22 @@ case "$cmd" in
     fi
     hostname="ct"
     net0=""
+    desc=""
     args=("$@")
     i=1
     while (( i < ${#args[@]} )); do
       case "${args[$i]}" in
-        --hostname) hostname="${args[$((i+1))]:-ct}"; i=$((i+2)) ;;
-        --net0)     net0="${args[$((i+1))]:-}"; i=$((i+2)) ;;
-        *)          i=$((i+1)) ;;
+        --hostname)    hostname="${args[$((i+1))]:-ct}"; i=$((i+2)) ;;
+        --net0)        net0="${args[$((i+1))]:-}"; i=$((i+2)) ;;
+        --description) desc="${args[$((i+1))]:-}"; i=$((i+2)) ;;
+        *)             i=$((i+1)) ;;
       esac
     done
     printf '%s running %s\n' "$id" "$hostname" >> "$ST/pct-list.txt"
     printf 'net0: %s\n' "$net0" > "$ST/pct-net-${id}.txt"
+    if [[ -n "$desc" ]]; then
+      printf '%s' "$desc" > "$ST/pct-desc-${id}.txt"
+    fi
     ;;
   push)
     printf '%s\n' "$*" >> "$ST/pct-push.txt"
@@ -309,6 +329,18 @@ case "$cmd" in
         ;;
       *"systemctl status"*|*"journalctl"*)
         echo "mock: active (running)"
+        ;;
+      *"test -x /usr/local/bin/secondbrain-ctl"*)
+        if [[ "${MOCK_NO_CTL_HELPER:-0}" == "1" ]]; then exit 1; fi
+        exit 0
+        ;;
+      "secondbrain-ctl status"|"secondbrain-ctl doctor")
+        if [[ -f "$ST/secondbrain-ctl.out" ]]; then
+          cat "$ST/secondbrain-ctl.out"
+        else
+          printf 'SecondBrain Status (mock)\n'
+        fi
+        exit "$(cat "$ST/secondbrain-ctl.rc" 2>/dev/null || echo 0)"
         ;;
       *"inner-setup.sh"*)
         if [[ "${MOCK_FAIL_INNER:-0}" == "1" ]]; then
@@ -383,6 +415,8 @@ fi
 if [[ -n "$out" && "$out" != "/dev/null" ]]; then
   if [[ "$*" == *"setup-inner.sh"* && -n "${MOCK_INNER_FETCH_FILE:-}" ]]; then
     cp "$MOCK_INNER_FETCH_FILE" "$out"
+  elif [[ "$*" == *"secondbrain-cli.sh"* && -n "${MOCK_CLI_FETCH_FILE:-}" ]]; then
+    cp "$MOCK_CLI_FETCH_FILE" "$out"
   else
     : > "$out"
   fi
@@ -463,6 +497,8 @@ reset_state() {
   : > "$STATE/qm-list.txt"
   : > "$STATE/pveam-list-local.txt"
   : > "$STATE/whiptail-calls.txt"
+  : > "$STATE/timedatectl-calls.txt"
+  rm -f "$STATE/secondbrain-ctl.out" "$STATE/secondbrain-ctl.rc" "$STATE"/pct-desc-*.txt
   echo vmbr0 > "$STATE/bridges.txt"
   cat > "$STATE/pvesm-rootdir.txt" <<'EOF'
 Name             Type     Status           Total            Used       Available        %
@@ -490,12 +526,12 @@ run_outer() {
     # Simuliert den One-Liner: bash -c "$(wget ...)" (ohne BASH_SOURCE)
     script_src="$(cat "$OUTER")"
     OUT="$(env -i PATH="$BIN" HOME="$SB/root" TMPDIR="$SB/tmp" \
-      SECONDBRAIN_LOG_DIR="$STATE/logs" MOCK_STATE="$STATE" MOCK_SB="$SB" \
+      SECONDBRAIN_LOG_DIR="$STATE/logs" SECONDBRAIN_HOST_BIN_DIR="$SB/hostbin" MOCK_STATE="$STATE" MOCK_SB="$SB" \
       ${CASE_ENV[@]+"${CASE_ENV[@]}"} \
       bash -c "$script_src" secondbrain ${CASE_ARGS[@]+"${CASE_ARGS[@]}"} ${extra_args[@]+"${extra_args[@]}"} 2>&1)"
   else
     OUT="$(env -i PATH="$BIN" HOME="$SB/root" TMPDIR="$SB/tmp" \
-      SECONDBRAIN_LOG_DIR="$STATE/logs" MOCK_STATE="$STATE" MOCK_SB="$SB" \
+      SECONDBRAIN_LOG_DIR="$STATE/logs" SECONDBRAIN_HOST_BIN_DIR="$SB/hostbin" MOCK_STATE="$STATE" MOCK_SB="$SB" \
       ${CASE_ENV[@]+"${CASE_ENV[@]}"} \
       bash "$OUTER" ${CASE_ARGS[@]+"${CASE_ARGS[@]}"} ${extra_args[@]+"${extra_args[@]}"} 2>&1)"
   fi
@@ -505,7 +541,7 @@ run_outer() {
 
 run_outer_interactive() {
   local cmd env_prefix
-  env_prefix="env -i PATH='$BIN' HOME='$SB/root' TMPDIR='$SB/tmp' TERM='xterm' SECONDBRAIN_LOG_DIR='$STATE/logs' MOCK_STATE='$STATE' MOCK_SB='$SB'"
+  env_prefix="env -i PATH='$BIN' HOME='$SB/root' TMPDIR='$SB/tmp' TERM='xterm' SECONDBRAIN_LOG_DIR='$STATE/logs' SECONDBRAIN_HOST_BIN_DIR='$SB/hostbin' MOCK_STATE='$STATE' MOCK_SB='$SB'"
   if [[ ${#CASE_ENV[@]} -gt 0 ]]; then
     env_prefix+=" ${CASE_ENV[*]}"
   fi
@@ -576,7 +612,7 @@ expect_fail() { # desc pattern env...
 # =============================================================================
 
 begin "Statik: Syntax + kein Base64-Altblock"
-if bash -n "$OUTER" && bash -n "$INNER_SRC"; then pass "bash -n fuer beide Scripts"; else fail "bash -n"; fi
+if bash -n "$OUTER" && bash -n "$INNER_SRC" && bash -n "$REPO/secondbrain-cli.sh"; then pass "bash -n fuer alle Scripts"; else fail "bash -n"; fi
 if grep -q "INNER_SETUP_START" "$OUTER"; then fail "Base64-Altblock noch im Installer"; else pass "kein Base64-Altblock im Installer"; fi
 if grep -q "syncthing generate" "$INNER_SRC"; then pass "inner nutzt syncthing generate"; else fail "inner generate fehlt"; fi
 
@@ -585,7 +621,7 @@ reset_state
 CASE_ARGS=(--version)
 run_outer
 assert_rc 0 "Version rc=0"
-assert_out_has "Installer v3.0.1" "Version ausgegeben"
+assert_out_has "Installer v3.1.0" "Version ausgegeben"
 reset_state
 CASE_ARGS=(--help)
 run_outer
@@ -593,6 +629,8 @@ assert_rc 0 "Hilfe rc=0"
 assert_out_has "--update" "Hilfe nennt --update"
 assert_out_has "--non-interactive" "Hilfe nennt --non-interactive"
 assert_out_has "CT_STORAGE" "Hilfe nennt CT_STORAGE"
+assert_out_has "CT_TIMEZONE" "Hilfe nennt CT_TIMEZONE"
+assert_out_has "secondbrain status" "Hilfe nennt Host-CLI"
 reset_state
 CASE_ARGS=(--bogus)
 run_outer
@@ -630,6 +668,12 @@ assert_file_has "$STATE/pct-push.txt" "/root/setup.env" "setup.env gepusht"
 assert_file_has "$STATE/pushed-setup.env" "SYNC_GUI_PASS=supersecret" "Passwort in setup.env"
 assert_file_has "$STATE/pct-exec.txt" "INNER_UPDATE=0" "inner mit INNER_UPDATE=0"
 assert_file_has "$STATE/pct-exec.txt" "INNER_CTID=150" "inner mit INNER_CTID=150"
+assert_file_has "$STATE/pct-exec.txt" "INNER_TIMEZONE=Europe/Berlin" "inner mit INNER_TIMEZONE=Europe/Berlin"
+assert_out_has "Zeitzone: Europe/Berlin" "Zeitzone in Ausgabe"
+assert_file_exists "$SB/hostbin/secondbrain" "Host-CLI installiert"
+assert_file_has "$SB/hostbin/secondbrain" "SecondBrain Host-CLI" "Host-CLI Inhalt"
+if [[ -x "$SB/hostbin/secondbrain" ]]; then pass "Host-CLI ausfuehrbar"; else fail "Host-CLI nicht ausfuehrbar"; fi
+assert_out_has "Host-CLI installiert: secondbrain status|doctor [VMID]" "Host-CLI-Meldung"
 assert_file_has "$STATE/pct-exec.txt" "bash /root/inner-setup.sh" "inner ausgefuehrt"
 assert_file_has "$STATE/pct-exec.txt" "cat /root/DEVICE-SETUP.md" "DEVICE-SETUP angezeigt"
 assert_file_exists "$STATE/logs/secondbrain-setup-150.log" "Setup-Log auf Host"
@@ -704,6 +748,183 @@ CASE_ARGS=(--non-interactive)
 run_outer
 assert_rc 0 "Create erfolgreich"
 assert_no_file "$STATE/pveam-download.txt" "kein erneuter Download"
+
+# --- Zeitzone / Speicherwarnung / Host-CLI ---
+begin "Zeitzone: CT_TIMEZONE ueberschreibt Host-Zeitzone"
+reset_state
+CASE_ENV=(CT_ID=160 CT_IP=dhcp SYNC_PASS=x CT_TIMEZONE=America/New_York)
+CASE_ARGS=(--non-interactive)
+run_outer
+assert_rc 0 "Create mit CT_TIMEZONE erfolgreich"
+assert_file_has "$STATE/pct-exec.txt" "INNER_TIMEZONE=America/New_York" "CT_TIMEZONE an inner uebergeben"
+assert_out_has "Zeitzone: America/New_York" "Zeitzone in Ausgabe"
+
+expect_fail "CT_TIMEZONE ungueltig" "Ungueltige Zeitzone" CT_ID=150 CT_IP=dhcp SYNC_PASS=x CT_TIMEZONE="../etc/passwd"
+
+begin "Zeitzone: Fallback ohne timedatectl-Ergebnis"
+reset_state
+cat > "$STATE/pvesm-rootdir.txt" <<'EOF'
+Name             Type     Status           Total            Used       Available        %
+local-lvm     lvmthin     active       794820608               0       794820608    0.00%
+EOF
+CASE_ENV=(CT_ID=161 CT_IP=dhcp SYNC_PASS=x MOCK_HOST_TZ="")
+CASE_ARGS=(--non-interactive)
+run_outer
+assert_rc 0 "Create mit leerer Host-Zeitzone"
+assert_file_has "$STATE/pct-exec.txt" "INNER_TIMEZONE=Europe/Berlin" "Fallback Europe/Berlin"
+
+begin "Speicherwarnung non-interaktiv: Disk groesser als frei"
+reset_state
+cat > "$STATE/pvesm-rootdir.txt" <<'EOF'
+Name             Type     Status           Total            Used       Available        %
+local-lvm     lvmthin     active       794820608               0         3145728    99.60%
+EOF
+CASE_ENV=(CT_ID=150 CT_IP=dhcp SYNC_PASS=x CT_STORAGE=local-lvm CT_DISK=16G)
+CASE_ARGS=(--non-interactive)
+run_outer
+assert_rc 0 "Create trotz Warnung erfolgreich"
+assert_out_has "hat nur 3 GiB frei, angefragt sind 16G" "Warnung ausgegeben"
+assert_out_has "Thin-Provisioning" "Hinweis Thin-Provisioning"
+assert_file_has "$STATE/pct-create-args.txt" "--rootfs local-lvm:16" "Disk trotzdem 16G"
+
+begin "Speicherwarnung non-interaktiv: genug Platz -> keine Warnung"
+reset_state
+CASE_ENV=(CT_ID=150 CT_IP=dhcp SYNC_PASS=x CT_STORAGE=local-lvm CT_DISK=16G)
+CASE_ARGS=(--non-interactive)
+run_outer
+assert_rc 0 "Create erfolgreich"
+assert_out_lacks "Wenig Speicherplatz" "keine Low-Space-Warnung"
+
+begin "Host-CLI: bestehende fremde Datei wird gesichert"
+reset_state
+mkdir -p "$SB/hostbin"
+printf '#!/bin/sh\necho fremd\n' > "$SB/hostbin/secondbrain"
+chmod 755 "$SB/hostbin/secondbrain"
+CASE_ENV=(CT_ID=162 CT_IP=dhcp SYNC_PASS=x)
+CASE_ARGS=(--non-interactive)
+run_outer
+assert_rc 0 "Create erfolgreich"
+assert_file_exists "$SB/hostbin/secondbrain.bak" "Backup .bak angelegt"
+assert_file_has "$SB/hostbin/secondbrain.bak" "echo fremd" "Backup enthaelt alte Datei"
+assert_file_has "$SB/hostbin/secondbrain" "SecondBrain Host-CLI" "neue Host-CLI installiert"
+assert_out_has "gesichert nach" "Backup-Hinweis in Ausgabe"
+
+begin "Host-CLI: Download im One-Liner-Pfad"
+reset_state
+CASE_NO_INNER=1
+CASE_VIA_STDIN=1
+CASE_ENV=(CT_ID=163 CT_IP=dhcp SYNC_PASS=x MOCK_INNER_FETCH_FILE="$INNER_SRC" MOCK_CLI_FETCH_FILE="$REPO/secondbrain-cli.sh")
+CASE_ARGS=(--non-interactive)
+run_outer
+assert_rc 0 "One-Liner erfolgreich"
+assert_file_exists "$SB/hostbin/secondbrain" "Host-CLI per Download installiert"
+assert_file_has "$SB/hostbin/secondbrain" "SecondBrain Host-CLI" "geladene Host-CLI geprueft"
+
+begin "Host-CLI: One-Liner ohne CLI-Download (Warnung, kein Abbruch)"
+reset_state
+CASE_NO_INNER=1
+CASE_VIA_STDIN=1
+CASE_ENV=(CT_ID=164 CT_IP=dhcp SYNC_PASS=x MOCK_INNER_FETCH_FILE="$INNER_SRC")
+CASE_ARGS=(--non-interactive)
+run_outer
+assert_rc 0 "Create trotz CLI-Download-Fehler erfolgreich"
+assert_out_has "Host-CLI secondbrain konnte nicht geladen werden" "Warnung bei CLI-Download-Fehler"
+assert_no_file "$SB/hostbin/secondbrain" "keine Host-CLI installiert"
+
+# --- Host-CLI secondbrain-cli.sh (status/doctor) ---
+begin "Host-CLI: Auto-Erkennung und Befehle"
+reset_state
+printf '150 running secondbrain\n' > "$STATE/pct-list.txt"
+printf 'SecondBrain (LLM-Wiki): Syncthing + Obsidian-Vaults\n' > "$STATE/pct-desc-150.txt"
+printf 'SecondBrain Status (status)\n[ OK ] Test\n' > "$STATE/secondbrain-ctl.out"
+echo 0 > "$STATE/secondbrain-ctl.rc"
+
+run_cli() {
+  OUT="$(env -i PATH="$BIN" HOME="$SB/root" TMPDIR="$SB/tmp" \
+    MOCK_STATE="$STATE" MOCK_SB="$SB" MOCK_NO_CTL_HELPER="${MOCK_NO_CTL_HELPER:-0}" \
+    bash "$REPO/secondbrain-cli.sh" "$@" 2>&1)"
+  RC=$?
+}
+
+run_cli status
+assert_rc 0 "secondbrain status rc=0"
+assert_out_has "SecondBrain Status (status)" "Ausgabe des Container-Helfers"
+assert_file_has "$STATE/pct-exec.txt" "150 secondbrain-ctl status" "pct exec secondbrain-ctl status"
+
+: > "$STATE/pct-exec.txt"
+run_cli doctor 150
+assert_rc 0 "secondbrain doctor 150 rc=0"
+assert_file_has "$STATE/pct-exec.txt" "150 secondbrain-ctl doctor" "pct exec secondbrain-ctl doctor"
+
+: > "$STATE/pct-exec.txt"
+run_cli status 150
+assert_file_has "$STATE/pct-exec.txt" "150 test -x /usr/local/bin/secondbrain-ctl" "Helfer-Existenz geprueft vor Aufruf"
+
+run_cli --help
+assert_rc 0 "secondbrain --help rc=0"
+assert_out_has "secondbrain status [VMID]" "Hilfe nennt status"
+assert_out_has "secondbrain doctor [VMID]" "Hilfe nennt doctor"
+run_cli --version
+assert_rc 0 "secondbrain --version rc=0"
+assert_out_has "Host-CLI v1.0.0" "Version ausgegeben"
+
+begin "Host-CLI: Fehlerfaelle (Auswahl, gestoppt, Helfer fehlt, Exit-Code)"
+reset_state
+run_cli status
+assert_rc 1 "kein Container -> rc=1"
+assert_out_has "Kein SecondBrain-Container gefunden" "Meldung kein Container"
+assert_out_has "secondbrain status 122" "Tipp mit Beispiel-VMID"
+
+reset_state
+printf '150 running sb1\n151 running sb2\n' > "$STATE/pct-list.txt"
+printf 'SecondBrain eins\n' > "$STATE/pct-desc-150.txt"
+printf 'SecondBrain zwei\n' > "$STATE/pct-desc-151.txt"
+run_cli status
+assert_rc 1 "mehrere Container ohne VMID -> rc=1"
+assert_out_has "Mehrere SecondBrain-Container gefunden" "Mehrdeutigkeit gemeldet"
+assert_out_has "VMID 150" "Kandidat 150 gelistet"
+assert_out_has "VMID 151" "Kandidat 151 gelistet"
+run_cli status 151
+assert_rc 0 "explizite VMID bei Mehrdeutigkeit"
+assert_file_has "$STATE/pct-exec.txt" "151 secondbrain-ctl status" "VMID 151 verwendet"
+
+reset_state
+printf '150 stopped secondbrain\n' > "$STATE/pct-list.txt"
+printf 'SecondBrain\n' > "$STATE/pct-desc-150.txt"
+run_cli status
+assert_rc 1 "gestoppter Container -> rc=1"
+assert_out_has "Container 150 laeuft nicht" "Meldung laeuft nicht"
+assert_out_has "pct start 150" "Hinweis pct start"
+
+reset_state
+printf '150 running secondbrain\n' > "$STATE/pct-list.txt"
+printf 'SecondBrain\n' > "$STATE/pct-desc-150.txt"
+printf 'SecondBrain Status (status)\n[FAIL] Test\n' > "$STATE/secondbrain-ctl.out"
+echo 1 > "$STATE/secondbrain-ctl.rc"
+run_cli status
+assert_rc 1 "Exit-Code des Helfers wird durchgereicht"
+
+reset_state
+printf '150 running secondbrain\n' > "$STATE/pct-list.txt"
+printf 'SecondBrain\n' > "$STATE/pct-desc-150.txt"
+MOCK_NO_CTL_HELPER=1 run_cli status
+assert_rc 1 "fehlender Helfer -> rc=1"
+assert_out_has "secondbrain-ctl fehlt" "Meldung Helfer fehlt"
+assert_out_has "--update 150" "Hinweis --update"
+
+reset_state
+printf '150 running other\n' > "$STATE/pct-list.txt"
+printf 'Ganz anderer Container\n' > "$STATE/pct-desc-150.txt"
+run_cli status
+assert_rc 1 "fremder Container wird nicht erkannt"
+assert_out_has "Kein SecondBrain-Container gefunden" "fremde Description ignoriert"
+
+run_cli bogus
+assert_rc 2 "unbekannter Befehl -> rc=2"
+assert_out_has "Unbekannter Befehl" "Meldung unbekannter Befehl"
+run_cli status abc
+assert_rc 2 "nicht-numerische VMID -> rc=2"
+assert_out_has "VMID muss numerisch sein" "Meldung VMID numerisch"
 
 # --- Validierung / Fehleingaben ---
 expect_fail "VMID nicht numerisch" "Container-ID darf nur Ziffern" CT_ID=abc CT_IP=dhcp SYNC_PASS=x
@@ -794,6 +1015,8 @@ assert_file_lacks "$STATE/pct-push.txt" "/root/setup.env" "setup.env nicht ueber
 assert_no_file "$STATE/pushed-setup.env" "setup.env unveraendert"
 assert_file_has "$STATE/pct-exec.txt" "INNER_UPDATE=1" "inner mit INNER_UPDATE=1"
 assert_file_has "$STATE/pct-exec.txt" "INNER_CTID=105" "inner mit INNER_CTID=105"
+assert_file_has "$STATE/pct-exec.txt" "INNER_TIMEZONE=Europe/Berlin" "Update: INNER_TIMEZONE uebergeben"
+assert_file_exists "$SB/hostbin/secondbrain" "Host-CLI bei Update installiert"
 assert_file_has "$STATE/pct-exec.txt" "cat /root/DEVICE-SETUP.md" "DEVICE-SETUP angezeigt"
 assert_out_has "Update abgeschlossen: Container 105" "Abschlussmeldung Update"
 assert_out_has "User: admin" "bestehender Web-UI-User uebernommen"
@@ -898,7 +1121,66 @@ assert_file_has "$STATE/pct-create-args.txt" "--hostname intbrain" "Hostname ueb
 assert_file_has "$STATE/pct-create-args.txt" "--rootfs local-lvm:16" "Storage aus Menue"
 assert_file_has "$STATE/pushed-setup.env" "SYNC_GUI_PASS=geheimpass" "Passwort uebernommen"
 assert_file_has "$STATE/whiptail-calls.txt" "Zusammenfassung" "Zusammenfassung angezeigt"
+assert_file_has "$STATE/whiptail-calls.txt" "Zeitzone:     Europe/Berlin" "Zusammenfassung zeigt Zeitzone"
 assert_file_has "$STATE/whiptail-calls.txt" "--menu" "Storage-Menue genutzt"
+assert_file_exists "$SB/hostbin/secondbrain" "Host-CLI auch interaktiv installiert"
+
+begin "Interaktiv: Speicherwarnung mit Nein-Schleife und Ja"
+reset_state
+cat > "$STATE/pvesm-rootdir.txt" <<'EOF'
+Name             Type     Status           Total            Used       Available        %
+local-lvm     lvmthin     active       794820608               0         2097152    99.70%
+EOF
+cat > "$STATE/whiptail-answers.txt" <<'EOF'
+150
+intbrain
+vmbr0
+dhcp
+16G
+no
+8G
+yes
+2048
+2
+
+syncthing
+pw
+pw
+yes
+EOF
+CASE_ARGS=()
+run_outer_interactive
+assert_rc 0 "Create nach Low-Space-Bestaetigung erfolgreich"
+if [[ "$(grep -cF 'Wenig Speicherplatz' "$STATE/whiptail-calls.txt")" -eq 2 ]]; then
+  pass "Warnung zweimal angezeigt (Nein -> erneut gefragt)"
+else
+  fail "Warnung nicht zweimal angezeigt"
+fi
+assert_file_has "$STATE/whiptail-calls.txt" "Storage 'local-lvm' hat nur 2 GiB frei" "Warnung nennt freien Platz"
+assert_file_has "$STATE/whiptail-calls.txt" "Hinweis: Storage 'local-lvm' hat nur 2 GiB frei (Disk 8G, Thin-Provisioning)." "Zusammenfassung mit Speicher-Hinweis"
+assert_file_has "$STATE/pct-create-args.txt" "--rootfs local-lvm:8" "zweite Disk-Eingabe 8G verwendet"
+assert_file_has "$STATE/pct-exec.txt" "INNER_TIMEZONE=Europe/Berlin" "Zeitzone auch interaktiv uebergeben"
+
+begin "Interaktiv: Low-Space-Warnung mit Nein und Abbruch"
+reset_state
+cat > "$STATE/pvesm-rootdir.txt" <<'EOF'
+Name             Type     Status           Total            Used       Available        %
+local-lvm     lvmthin     active       794820608               0         2097152    99.70%
+EOF
+cat > "$STATE/whiptail-answers.txt" <<'EOF'
+150
+intbrain
+vmbr0
+dhcp
+16G
+no
+__CANCEL__
+EOF
+CASE_ARGS=()
+run_outer_interactive
+assert_rc 1 "Abbruch in der Schleife -> rc=1"
+assert_file_has "$STATE/whiptail-calls.txt" "Wenig Speicherplatz" "Warnung erschien"
+assert_no_file "$STATE/pct-create-args.txt" "nichts angelegt"
 
 begin "Interaktiv: ungueltige VMID wird erneut abgefragt"
 reset_state

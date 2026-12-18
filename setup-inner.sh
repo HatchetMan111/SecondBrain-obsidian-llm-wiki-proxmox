@@ -18,6 +18,7 @@ VAULT_BASE="/srv/vaults"
 GUI_PORT="8384"
 INNER_UPDATE="${INNER_UPDATE:-0}"
 INNER_CTID="${INNER_CTID:-<CTID>}"
+INNER_TIMEZONE="${INNER_TIMEZONE:-}"
 
 PHASE="Start"
 on_err() {
@@ -71,6 +72,27 @@ fi
 rm -f /tmp/apt-install.log
 command -v syncthing >/dev/null 2>&1 || die "syncthing wurde nicht installiert."
 command -v jq >/dev/null 2>&1 || die "jq wurde nicht installiert."
+
+# =====================================================================
+# [1b/9] Zeitzone setzen (vom Host uebernommen)
+# =====================================================================
+PHASE="Zeitzone"
+if [ -n "$INNER_TIMEZONE" ]; then
+  if [ -e "/usr/share/zoneinfo/$INNER_TIMEZONE" ]; then
+    log "Zeitzone setzen: $INNER_TIMEZONE"
+    tz_ok=0
+    if command -v timedatectl >/dev/null 2>&1 && timedatectl set-timezone "$INNER_TIMEZONE" >/dev/null 2>&1; then
+      tz_ok=1
+    fi
+    if [ "$tz_ok" != "1" ]; then
+      ln -sf "/usr/share/zoneinfo/$INNER_TIMEZONE" /etc/localtime
+      printf '%s\n' "$INNER_TIMEZONE" > /etc/timezone
+    fi
+    systemctl restart cron >/dev/null 2>&1 || true
+  else
+    log "WARNUNG: Zeitzone '$INNER_TIMEZONE' nicht gefunden - Zeitzone bleibt unveraendert."
+  fi
+fi
 
 # =====================================================================
 # [2/9] Syncthing-Systembenutzer
@@ -636,6 +658,236 @@ cat > /etc/cron.d/secondbrain-maintain <<'EOF'
 EOF
 chmod 644 /etc/cron.d/vault-git /etc/cron.d/secondbrain-maintain
 
+# Status-/Diagnose-Helfer im Container (Aufruf ueber Host-CLI 'secondbrain')
+cat > /usr/local/bin/secondbrain-ctl <<'CTLEOF'
+#!/usr/bin/env bash
+# SecondBrain Container-Helfer (Status/Doctor)
+set -u
+
+MODE="${1:-status}"
+DETAIL=0
+case "$MODE" in
+  status) DETAIL=0 ;;
+  doctor) DETAIL=1 ;;
+  -h|--help|help)
+    cat <<'EOF'
+SecondBrain Container-Helfer
+
+Aufruf:
+  secondbrain-ctl status    Kompakter Gesundheitscheck
+  secondbrain-ctl doctor    Ausfuehrlicher Check mit Details
+
+Exit-Code: 0 = alles OK, 1 = mindestens ein FAIL
+EOF
+    exit 0
+    ;;
+  *)
+    printf 'Unbekannter Befehl: %s (status|doctor)\n' "$MODE" >&2
+    exit 2
+    ;;
+esac
+[ $# -le 1 ] || { printf 'Zu viele Argumente.\n' >&2; exit 2; }
+
+FAILS=0
+WARNS=0
+ok()     { printf '[ OK ] %s\n' "$*"; }
+warn()   { WARNS=$((WARNS + 1)); printf '[WARN] %s\n' "$*"; }
+fail()   { FAILS=$((FAILS + 1)); printf '[FAIL] %s\n' "$*"; }
+detail() { [ "$DETAIL" = "1" ] && printf '       %s\n' "$*"; return 0; }
+
+CT_SYNC_USER="syncthing"
+CT_SYNC_HOME="/home/syncthing"
+VAULT_BASE="/srv/vaults"
+GUI_PORT="8384"
+
+SYNC_GUI_USER="syncthing"
+SYNC_GUI_PASS=""
+if [ -f /root/setup.env ]; then
+  # shellcheck disable=SC1091
+  . /root/setup.env
+fi
+SYNC_GUI_USER="${SYNC_GUI_USER:-syncthing}"
+SYNC_GUI_PASS="${SYNC_GUI_PASS:-}"
+
+CONFIG_XML=""
+paths_out="$(runuser -u "$CT_SYNC_USER" -- env HOME="$CT_SYNC_HOME" syncthing serve --paths 2>/dev/null || true)"
+CONFIG_XML="$(printf '%s\n' "$paths_out" | awk '/Configuration file:/{getline; gsub(/^[ \t]+/, ""); print; exit}')"
+if [ -z "$CONFIG_XML" ] || [ ! -f "$CONFIG_XML" ]; then
+  for cand in "$CT_SYNC_HOME/.local/state/syncthing/config.xml" "$CT_SYNC_HOME/.config/syncthing/config.xml"; do
+    if [ -f "$cand" ]; then
+      CONFIG_XML="$cand"
+      break
+    fi
+  done
+fi
+API_KEY=""
+if [ -n "$CONFIG_XML" ] && [ -f "$CONFIG_XML" ]; then
+  API_KEY="$(sed -n 's|.*<apikey>\(.*\)</apikey>.*|\1|p' "$CONFIG_XML" | head -n1)"
+fi
+
+api_get() {
+  [ -n "$API_KEY" ] || return 1
+  curl -fsS --max-time 5 -H "X-API-Key: $API_KEY" "http://127.0.0.1:${GUI_PORT}$1" 2>/dev/null
+}
+
+TZ_SHOW="$(timedatectl show -p Timezone --value 2>/dev/null | tr -d '[:space:]' || true)"
+if [ -z "$TZ_SHOW" ] && [ -r /etc/timezone ]; then
+  TZ_SHOW="$(tr -d '[:space:]' < /etc/timezone 2>/dev/null || true)"
+fi
+[ -n "$TZ_SHOW" ] || TZ_SHOW="unbekannt"
+HOST_NAME="$(hostname 2>/dev/null || echo secondbrain)"
+IP_SHOW="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+
+printf 'SecondBrain Status (%s)\n' "$MODE"
+printf 'Host:        %s\n' "$HOST_NAME"
+printf 'Web-UI:      http://%s:%s (User: %s)\n' "${IP_SHOW:-<IP>}" "$GUI_PORT" "$SYNC_GUI_USER"
+printf 'Zeitzone:    %s   Datum: %s\n' "$TZ_SHOW" "$(date '+%Y-%m-%d %H:%M:%S %Z')"
+echo
+
+# --- Dienste ---
+if systemctl is-active --quiet syncthing@syncthing.service; then
+  ok "Dienst syncthing@syncthing.service laeuft"
+else
+  fail "Dienst syncthing@syncthing.service ist NICHT aktiv (systemctl status syncthing@syncthing.service)"
+fi
+if systemctl is-enabled --quiet syncthing@syncthing.service 2>/dev/null; then
+  detail "Dienst syncthing@syncthing.service ist fuer Autostart aktiviert"
+else
+  warn "Dienst syncthing@syncthing.service ist nicht fuer Autostart aktiviert (systemctl enable syncthing@syncthing.service)"
+fi
+if systemctl is-active --quiet cron; then
+  ok "Dienst cron laeuft (Auto-Commit/Inbox)"
+else
+  fail "Dienst cron ist NICHT aktiv (systemctl status cron)"
+fi
+
+# --- API / Version / Device-ID ---
+if [ -z "$API_KEY" ]; then
+  fail "API-Key nicht in $CONFIG_XML gefunden"
+else
+  api_ver="$(api_get /rest/system/version | jq -r '.version // empty' 2>/dev/null || true)"
+  if [ -n "$api_ver" ]; then
+    ok "Syncthing-API erreichbar (Version $api_ver)"
+  else
+    fail "Syncthing-API nicht erreichbar (http://127.0.0.1:${GUI_PORT})"
+  fi
+  dev_id="$(api_get /rest/system/status | jq -r '.myID // empty' 2>/dev/null || true)"
+  if [ -n "$dev_id" ]; then
+    ok "Device-ID: $dev_id"
+  else
+    warn "Device-ID nicht ermittelbar (API)"
+  fi
+fi
+
+# --- Web-UI-Login ---
+http_code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -u "${SYNC_GUI_USER}:${SYNC_GUI_PASS}" "http://127.0.0.1:${GUI_PORT}/" 2>/dev/null || true)"
+case "$http_code" in
+  200|302|303) ok "Web-UI-Login funktioniert (User: $SYNC_GUI_USER)" ;;
+  *) fail "Web-UI-Login fehlgeschlagen (HTTP ${http_code:-keine Antwort})" ;;
+esac
+
+# --- Syncthing-Folder ---
+folders_json="$(api_get /rest/config/folders || true)"
+if [ -n "$folders_json" ] && printf '%s' "$folders_json" | jq -e 'type == "array"' >/dev/null 2>&1; then
+  folder_count="$(printf '%s' "$folders_json" | jq 'length' 2>/dev/null || echo 0)"
+  if [ "${folder_count:-0}" -ge 2 ]; then
+    ok "Syncthing-Folder konfiguriert: $folder_count"
+  else
+    warn "Nur ${folder_count:-0} Syncthing-Folder konfiguriert (erwartet: 2)"
+  fi
+  while IFS=$'\t' read -r fid label path; do
+    [ -n "$fid" ] || continue
+    db="$(api_get "/rest/db/status?folder=$fid" || true)"
+    state="$(printf '%s' "$db" | jq -r '.state // "unknown"' 2>/dev/null || echo unknown)"
+    errs="$(printf '%s' "$db" | jq -r '.errors // 0' 2>/dev/null || echo 0)"
+    detail "Folder '$label': Pfad $path"
+    if [ "${errs:-0}" != "0" ]; then
+      fail "Folder '$label' ($fid): Fehler=$errs, Status=$state"
+    elif [ "$state" = "idle" ]; then
+      ok "Folder '$label' ($fid): $state, Fehler 0"
+    elif [ "$state" = "scanning" ] || [ "$state" = "syncing" ] || [ "$state" = "sync-preparing" ]; then
+      ok "Folder '$label' ($fid): $state (laeuft)"
+    else
+      warn "Folder '$label' ($fid): Status=$state, Fehler=${errs:-0}"
+    fi
+    if [ ! -d "$path" ]; then
+      fail "Vault-Verzeichnis fehlt: $path"
+    fi
+  done < <(printf '%s' "$folders_json" | jq -r '.[] | [.id, (.label // .id), .path] | @tsv' 2>/dev/null)
+else
+  fail "Syncthing-Folder nicht abfragbar (API)"
+fi
+
+# --- Automation (Cron + Skripte) ---
+auto_missing=0
+for f in /etc/cron.d/vault-git /etc/cron.d/secondbrain-maintain /usr/local/bin/vault-git-commit /usr/local/bin/track-pending.sh; do
+  if [ -e "$f" ]; then
+    detail "vorhanden: $f"
+  else
+    auto_missing=$((auto_missing + 1))
+    fail "Datei fehlt: $f (Installer mit --update ausfuehren)"
+  fi
+done
+if [ "$auto_missing" -eq 0 ]; then
+  ok "Automation vollstaendig (Cron, Git-Auto-Commit, Pending-Inbox)"
+fi
+
+# --- Speicher ---
+if [ -d "$VAULT_BASE" ]; then
+  use_pct="$(df -Pk "$VAULT_BASE" 2>/dev/null | awk 'NR==2 {gsub(/%/,"",$5); print $5}' || true)"
+  avail_mb="$(df -Pm "$VAULT_BASE" 2>/dev/null | awk 'NR==2 {print $4}' || true)"
+  if [[ "$use_pct" =~ ^[0-9]+$ ]]; then
+    if [ "$use_pct" -ge 90 ]; then
+      warn "Speicher fast voll: ${use_pct}% belegt (${avail_mb:-?} MB frei)"
+    else
+      ok "Speicher: ${use_pct}% belegt (${avail_mb:-?} MB frei)"
+    fi
+  else
+    warn "Speicherbelegung nicht ermittelbar"
+  fi
+fi
+
+# --- Vaults / Git / Pending ---
+for v in work private; do
+  d="$VAULT_BASE/$v"
+  if [ ! -d "$d" ]; then
+    fail "Vault fehlt: $d"
+    continue
+  fi
+  if [ "$DETAIL" = "1" ]; then
+    v_size="$(du -sh "$d" 2>/dev/null | awk '{print $1}' || true)"
+    detail "Vault $v: Groesse ${v_size:-?}"
+  fi
+  if [ -d "$d/.git" ]; then
+    last="$(runuser -u "$CT_SYNC_USER" -- env HOME="$CT_SYNC_HOME" git -C "$d" log -1 --format='%h %ad' --date=format:'%Y-%m-%d %H:%M' 2>/dev/null || true)"
+    changed="$(runuser -u "$CT_SYNC_USER" -- env HOME="$CT_SYNC_HOME" git -C "$d" status --porcelain 2>/dev/null | wc -l | tr -d ' ' || true)"
+    if [ -n "$last" ]; then
+      ok "Vault $v: letzter Commit $last"
+      detail "Vault $v: ${changed:-0} uncommittete Aenderungen (Auto-Commit alle 2h)"
+    else
+      warn "Vault $v: Git-Repo ohne Commit/History"
+    fi
+  else
+    warn "Vault $v: kein Git-Repo (git init fehlt)"
+  fi
+  if [ -f "$d/pending.md" ]; then
+    open_count="$(grep -c '^- \[ \]' "$d/pending.md" 2>/dev/null || true)"
+    detail "Vault $v: ${open_count:-0} offene Quellen in pending.md"
+  else
+    detail "Vault $v: pending.md fehlt (wird von track-pending.sh angelegt)"
+  fi
+done
+
+echo
+if [ "$FAILS" -gt 0 ]; then
+  printf 'Ergebnis: %d FAIL, %d WARN\n' "$FAILS" "$WARNS"
+  exit 1
+fi
+printf 'Ergebnis: alles OK (%d WARN)\n' "$WARNS"
+exit 0
+CTLEOF
+chmod 755 /usr/local/bin/secondbrain-ctl
+
 chown -R "$CT_SYNC_USER":"$CT_SYNC_USER" "$VAULT_BASE"
 
 # =====================================================================
@@ -646,6 +898,11 @@ PHASE="Geraete-Anleitung"
 log "[9/9] Geraete-Anleitung schreiben"
 IP_ADDR="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
 [ -n "$IP_ADDR" ] || IP_ADDR="<Container-IP>"
+TZ_SHOW="$(timedatectl show -p Timezone --value 2>/dev/null | tr -d '[:space:]' || true)"
+if [ -z "$TZ_SHOW" ] && [ -r /etc/timezone ]; then
+  TZ_SHOW="$(tr -d '[:space:]' < /etc/timezone 2>/dev/null || true)"
+fi
+[ -n "$TZ_SHOW" ] || TZ_SHOW="${INNER_TIMEZONE:-unbekannt}"
 
 {
   printf '# SecondBrain - Geraete-Einrichtung\n\n'
@@ -653,6 +910,7 @@ IP_ADDR="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
   printf -- '- Server-IP:        `%s`\n' "$IP_ADDR"
   printf -- '- Syncthing-Web-UI: `http://%s:8384`  (User: `%s`)\n' "$IP_ADDR" "$SYNC_GUI_USER"
   printf -- '- Server-Device-ID: `%s`\n' "$DEVICE_ID"
+  printf -- '- Zeitzone:         `%s`\n' "$TZ_SHOW"
   printf -- '- Syncthing-Folders (Server):\n'
   while IFS=: read -r label fid; do
     [ -n "$label" ] || continue

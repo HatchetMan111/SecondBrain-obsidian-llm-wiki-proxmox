@@ -45,7 +45,7 @@ link_real() {
   fi
 }
 REAL_TOOLS=(bash cat grep sed awk head tail sort tr cut wc cp mv rm mkdir rmdir mktemp
-  chmod find dirname basename tee seq date touch env ls printf base64 jq stat diff readlink)
+  chmod find dirname basename tee seq date touch env ls printf base64 jq stat diff readlink df du)
 for t in "${REAL_TOOLS[@]}"; do
   link_real "$t"
 done
@@ -84,6 +84,19 @@ ST="$MK/state"
 printf 'systemctl %s\n' "$*" >> "$ST/systemctl-calls.txt"
 if [[ "${1:-}" == "status" ]]; then
   echo "mock: active (running)"
+fi
+if [[ "${1:-}" == "is-active" ]]; then
+  svc="${*: -1}"
+  if [[ -f "$ST/inactive-services.txt" ]] && grep -qxF -- "$svc" "$ST/inactive-services.txt" 2>/dev/null; then
+    [[ "$*" == *"--quiet"* ]] || echo "inactive"
+    exit 3
+  fi
+  [[ "$*" == *"--quiet"* ]] || echo "active"
+  exit 0
+fi
+if [[ "${1:-}" == "is-enabled" ]]; then
+  [[ "$*" == *"--quiet"* ]] || echo "enabled"
+  exit 0
 fi
 exit 0
 MOCK
@@ -168,6 +181,32 @@ case "${1:-}" in
   -I) echo "${MOCK_CT_IP:-10.0.0.150}" ;;
   -s) echo "secondbrain" ;;
   *) echo "secondbrain" ;;
+esac
+MOCK
+
+write_mock timedatectl <<'MOCK'
+#!/usr/bin/env bash
+HS="$(dirname "$(readlink -f "$0")")"
+MK="$(dirname "$HS")"
+ST="$MK/state"
+printf 'timedatectl %s\n' "$*" >> "$ST/timedatectl-calls.txt"
+case "${1:-}" in
+  set-timezone)
+    printf '%s\n' "${2:-}" > "$ST/timezone.txt"
+    exit 0
+    ;;
+  show)
+    if [[ -f "$ST/timezone.txt" ]]; then
+      cat "$ST/timezone.txt"
+    else
+      echo "${MOCK_HOST_TZ:-Europe/Berlin}"
+    fi
+    exit 0
+    ;;
+  *)
+    printf '               Time zone: %s\n' "$(cat "$ST/timezone.txt" 2>/dev/null || echo Europe/Berlin)"
+    exit 0
+    ;;
 esac
 MOCK
 
@@ -322,6 +361,9 @@ else
       GET:/rest/system/status)
         body='{"myID":"TESTDEVICEID-AAAA-BBBB"}'
         ;;
+      GET:/rest/db/status*)
+        body='{"state":"idle","errors":0}'
+        ;;
       GET:/rest/config/gui)
         if [[ -f "$ST/gui.json" ]]; then
           resp_file="$ST/gui.json"
@@ -404,10 +446,14 @@ MOCK
 reset_inner() {
   rm -rf "$SB" "$STATE" "$MKROOT/inner-sandbox.sh"
   mkdir -p "$SB/root" "$SB/tmp" "$SB/home/root" "$SB/srv/vaults" \
-    "$SB/etc/systemd/system" "$SB/usr/local/bin" "$SB/etc/cron.d" "$SB/var/log" "$STATE"
+    "$SB/etc/systemd/system" "$SB/usr/local/bin" "$SB/etc/cron.d" "$SB/var/log" \
+    "$SB/usr/share/zoneinfo/Europe" "$STATE"
+  touch "$SB/usr/share/zoneinfo/Europe/Berlin"
   echo '[]' > "$STATE/folders.json"
   : > "$STATE/curl-calls.txt"
   : > "$STATE/systemctl-calls.txt"
+  : > "$STATE/timedatectl-calls.txt"
+  rm -f "$STATE/timezone.txt" "$STATE/inactive-services.txt"
 
   # Absolute Pfade ins Sandbox-Verzeichnis umschreiben (fuer Tests)
   sed -e "s|/tmp/|$SB/tmp/|g" \
@@ -418,6 +464,9 @@ reset_inner() {
       -e "s|/usr/local/bin|$SB/usr/local/bin|g" \
       -e "s|/etc/cron.d|$SB/etc/cron.d|g" \
       -e "s|/etc/secondbrain|$SB/etc/secondbrain|g" \
+      -e "s|/usr/share/zoneinfo|$SB/usr/share/zoneinfo|g" \
+      -e "s|/etc/localtime|$SB/etc/localtime|g" \
+      -e "s|/etc/timezone|$SB/etc/timezone|g" \
       -e "s|/var/log|$SB/var/log|g" \
       "$INNER_SRC" > "$MKROOT/inner-sandbox.sh"
   INNER_ENV=()
@@ -471,9 +520,10 @@ assert_dir_exists() {
 begin "Inner: Erstinstallation (Syncthing 1.29-Pfad)"
 reset_inner
 printf 'SYNC_GUI_USER=admin\nSYNC_GUI_PASS=geheim123\n' > "$SB/root/setup.env"
-INNER_ENV=(INNER_UPDATE=0 INNER_CTID=150)
+INNER_ENV=(INNER_UPDATE=0 INNER_CTID=150 INNER_TIMEZONE=Europe/Berlin)
 run_inner
 assert_rc 0 "Setup erfolgreich"
+assert_out_has "Zeitzone setzen: Europe/Berlin" "Zeitzone gesetzt"
 assert_out_has "Web-UI-Login verifiziert (User: admin)" "GUI-Login verifiziert"
 assert_out_has "[9/9] Geraete-Anleitung schreiben" "letzter Schritt erreicht"
 assert_out_lacks "FEHLER" "keine Fehlerausgabe"
@@ -543,6 +593,59 @@ assert_file_has "$STATE/curl-calls.txt" "-u admin:geheim123 http://127.0.0.1:838
 assert_file_has "$STATE/curl-calls.txt" "/rest/config/folders" "Folder-API genutzt"
 assert_file_has "$STATE/systemctl-calls.txt" "enable syncthing@syncthing.service" "Dienst enabled"
 assert_file_has "$STATE/systemctl-calls.txt" "restart syncthing@syncthing.service" "Dienst gestartet"
+assert_file_has "$STATE/timedatectl-calls.txt" "set-timezone Europe/Berlin" "timedatectl set-timezone"
+assert_file_has "$STATE/timezone.txt" "Europe/Berlin" "Zeitzone gespeichert"
+assert_file_has "$STATE/systemctl-calls.txt" "restart cron" "Cron nach Zeitzone neu gestartet"
+assert_file_has "$SB/root/DEVICE-SETUP.md" "- Zeitzone:         \`Europe/Berlin\`" "DEVICE-SETUP: Zeitzone"
+assert_file_exists "$SB/usr/local/bin/secondbrain-ctl" "secondbrain-ctl installiert"
+assert_file_has "$SB/usr/local/bin/secondbrain-ctl" "SecondBrain Status" "secondbrain-ctl Inhalt"
+
+# =============================================================================
+# Test 1b: secondbrain-ctl status/doctor (gesund + Fehlerfall)
+# =============================================================================
+begin "Inner: secondbrain-ctl status/doctor"
+run_ctl() {
+  OUT="$(env -i PATH="$IBIN" HOME="$SB/home/root" TMPDIR="$SB/tmp" \
+    MOCK_STATE="$STATE" MOCK_SB="$SB" MOCK_REAL_GIT="$REAL_GIT" \
+    MOCK_CT_IP="${MOCK_CT_IP:-10.0.0.150}" \
+    bash "$SB/usr/local/bin/secondbrain-ctl" "$@" 2>&1)"
+  RC=$?
+}
+run_ctl status
+assert_rc 0 "status: Exit 0 bei gesunder Installation"
+assert_out_has "SecondBrain Status (status)" "status: Kopfzeile"
+assert_out_has "Zeitzone:    Europe/Berlin" "status: Zeitzone angezeigt"
+assert_out_has "[ OK ] Dienst syncthing@syncthing.service laeuft" "status: Syncthing aktiv"
+assert_out_has "[ OK ] Dienst cron laeuft" "status: Cron aktiv"
+assert_out_has "[ OK ] Syncthing-API erreichbar (Version 1.29.5)" "status: API erreichbar"
+assert_out_has "[ OK ] Device-ID: TESTDEVICEID-AAAA-BBBB" "status: Device-ID"
+assert_out_has "[ OK ] Web-UI-Login funktioniert (User: admin)" "status: Login ok"
+assert_out_has "[ OK ] Folder 'work' (work): idle, Fehler 0" "status: Folder work idle"
+assert_out_has "[ OK ] Folder 'private' (private): idle, Fehler 0" "status: Folder private idle"
+assert_out_has "[ OK ] Automation vollstaendig" "status: Automation vollstaendig"
+assert_out_has "[ OK ] Speicher:" "status: Speicher"
+assert_out_has "[ OK ] Vault work: letzter Commit" "status: Vault work Commit"
+assert_out_has "[ OK ] Vault private: letzter Commit" "status: Vault private Commit"
+assert_out_has "Ergebnis: alles OK" "status: Ergebnis ok"
+assert_out_lacks "[FAIL]" "status: keine FAILs"
+assert_out_lacks "offene Quellen in pending.md" "status: doctor-Details nur bei doctor"
+
+run_ctl doctor
+assert_rc 0 "doctor: Exit 0 bei gesunder Installation"
+assert_out_has "Vault work: Groesse" "doctor: Vault-Groesse"
+assert_out_has "uncommittete Aenderungen" "doctor: Git-Aenderungen"
+assert_out_has "offene Quellen in pending.md" "doctor: Pending-Anzahl"
+assert_out_has "Folder 'work': Pfad $SB/srv/vaults/work" "doctor: Folder-Pfad"
+assert_out_lacks "[FAIL]" "doctor: keine FAILs"
+
+echo "syncthing@syncthing.service" > "$STATE/inactive-services.txt"
+run_ctl status
+assert_rc 1 "status: Exit 1 bei inaktivem Dienst"
+assert_out_has "[FAIL] Dienst syncthing@syncthing.service ist NICHT aktiv" "status: Syncthing FAIL"
+assert_out_has "Ergebnis: 1 FAIL" "status: FAIL gezaehlt"
+rm -f "$STATE/inactive-services.txt"
+run_ctl status
+assert_rc 0 "status: wieder gruen nach Dienststart"
 
 # =============================================================================
 # Test 2: track-pending.sh arbeitet korrekt
@@ -569,9 +672,12 @@ rm -f "$SB/srv/vaults/private/CLAUDE.md"
 jq '.user = "bestehend" | .password = "$2a$10$UNVERAENDERT"' "$STATE/gui.json" > "$STATE/gui.json.tmp" && mv "$STATE/gui.json.tmp" "$STATE/gui.json"
 : > "$STATE/curl-calls.txt"
 : > "$STATE/useradd-calls.txt"
-INNER_ENV=(INNER_UPDATE=1 INNER_CTID=150)
+: > "$STATE/timedatectl-calls.txt"
+INNER_ENV=(INNER_UPDATE=1 INNER_CTID=150 INNER_TIMEZONE=Europe/Berlin)
 run_inner
 assert_rc 0 "Update erfolgreich"
+assert_out_has "Zeitzone setzen: Europe/Berlin" "Update setzt Zeitzone erneut"
+assert_file_has "$STATE/timedatectl-calls.txt" "set-timezone Europe/Berlin" "timedatectl im Update"
 assert_out_has "bestehende Anmeldung bleibt unveraendert" "GUI-Auth uebersprungen"
 assert_out_lacks "Web-UI-Login verifiziert" "keine erneute Login-Pruefung"
 assert_file_has "$SB/srv/vaults/work/index.md" "Eigener Inhalt." "index.md erhalten"

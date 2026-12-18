@@ -13,9 +13,10 @@
 # =====================================================================
 # shellcheck disable=SC1090
 
-INSTALLER_VERSION="3.0.1"
+INSTALLER_VERSION="3.1.0"
 RAW_INSTALL_URL="https://raw.githubusercontent.com/HatchetMan111/SecondBrain-obsidian-llm-wiki-proxmox/main/install-obsidian-llm-wiki.sh"
 INNER_URL="${SECONDBRAIN_INNER_URL:-https://raw.githubusercontent.com/HatchetMan111/SecondBrain-obsidian-llm-wiki-proxmox/main/setup-inner.sh}"
+CLI_URL="${SECONDBRAIN_CLI_URL:-https://raw.githubusercontent.com/HatchetMan111/SecondBrain-obsidian-llm-wiki-proxmox/main/secondbrain-cli.sh}"
 
 set -Eeuo pipefail
 
@@ -42,6 +43,7 @@ UPDATE_MODE=0
 NONINTERACTIVE=0
 INNER_FILE=""
 INNER_SCRIPT=""
+HOST_CLI_SCRIPT=""
 CLI_VMID=""
 CREATED_CT=0
 
@@ -59,6 +61,8 @@ SYNC_GUI_USER="syncthing"
 SYNC_GUI_PASS=""
 SYNC_PASS_GENERATED=0
 TEMPLATE_VOL=""
+TIMEZONE=""
+SPACE_NOTE=""
 
 BACKTITLE="SecondBrain Installer v${INSTALLER_VERSION}"
 CLEANUP_FILES=()
@@ -132,6 +136,7 @@ Umgebungsvariablen fuer --non-interactive (alle optional):
   CT_RAM=2048           RAM in MB, 512-131072 (Default: 2048)
   CT_CORES=2            CPU-Cores, 1-64 (Default: 2)
   CT_SSH_KEY=           Pfad zum oeffentlichen SSH-Key auf dem Host (optional)
+  CT_TIMEZONE=Europe/Berlin  Zeitzone (Default: Zeitzone des Hosts)
   SYNC_USER=syncthing   Benutzername fuer das Syncthing-Web-UI
   SYNC_PASS=...         Passwort fuers Web-UI (leer = zufaellig generiert)
   CT_ID=105 --update    Update eines bestehenden Containers
@@ -146,6 +151,10 @@ Beispiele:
 
   # Update eines bestehenden Containers
   bash -c "\$(wget -qLO - ${RAW_INSTALL_URL})" _ --update 105
+
+Status pruefen (Host-CLI, wird bei Installation/Update nach /usr/local/bin/secondbrain installiert):
+  secondbrain status [VMID]    Kurzer Gesundheitscheck
+  secondbrain doctor [VMID]    Ausfuehrlicher Check mit Details
 EOF
 }
 
@@ -500,6 +509,50 @@ detect_bridge() {
   printf '%s' "vmbr0"
 }
 
+valid_timezone() {
+  local tz="$1"
+  case "$tz" in
+    ""|*..*|/*|*/|*[!A-Za-z0-9_+./-]*) return 1 ;;
+  esac
+  [[ "$tz" =~ ^[A-Za-z0-9_+.-]+(/[A-Za-z0-9_+.-]+)*$ ]]
+}
+
+detect_host_timezone() {
+  local tz=""
+  if command -v timedatectl >/dev/null 2>&1; then
+    tz="$(timedatectl show -p Timezone --value 2>/dev/null | tr -d '[:space:]' || true)"
+    if [ -z "$tz" ]; then
+      tz="$(timedatectl 2>/dev/null | awk -F': ' '/Time zone:/{print $2; exit}' | awk '{print $1}' || true)"
+    fi
+  fi
+  if [ -z "$tz" ] && [ -r /etc/timezone ]; then
+    tz="$(tr -d '[:space:]' < /etc/timezone || true)"
+  fi
+  printf '%s' "$tz"
+}
+
+prepare_timezone() {
+  local tz=""
+  if [ -n "${CT_TIMEZONE:-}" ]; then
+    tz="$(trim "$CT_TIMEZONE")"
+    if ! valid_timezone "$tz"; then
+      msg_error "Ungueltige Zeitzone: '$CT_TIMEZONE' (Beispiel: Europe/Berlin)."
+      exit 1
+    fi
+  else
+    tz="$(detect_host_timezone)"
+    if [ -z "$tz" ]; then
+      tz="Europe/Berlin"
+      msg_warn "Host-Zeitzone nicht ermittelbar - verwende $tz."
+    elif ! valid_timezone "$tz"; then
+      msg_warn "Host-Zeitzone '$tz' sieht ungewoehnlich aus - verwende Europe/Berlin."
+      tz="Europe/Berlin"
+    fi
+  fi
+  TIMEZONE="$tz"
+  msg_info "Zeitzone: $TIMEZONE"
+}
+
 # Aktive rootdir-Storages, Thin-Pools zuerst; Ausgabe: prio<TAB>name<TAB>type<TAB>avail<TAB>pct
 rootdir_storages() {
   pvesm status -content rootdir 2>/dev/null | awk 'NR>1 && $3=="active" {
@@ -520,6 +573,10 @@ detect_storage() {
 
 storage_available() {
   rootdir_storages | cut -f2 | grep -qxF -- "$1"
+}
+
+storage_available_kib() {
+  rootdir_storages | awk -F'\t' -v n="$1" '$2 == n { print $4; exit }'
 }
 
 ask_storage() {
@@ -567,7 +624,7 @@ container_exists() {
 # Eingaben: interaktiv
 # ---------------------------------------------------------------------
 collect_interactive() {
-  local raw err p2 bridge_default summary
+  local raw err p2 bridge_default summary avail_kib avail_gib
   bridge_default="$(detect_bridge)"
 
   while true; do
@@ -611,12 +668,26 @@ collect_interactive() {
       "1.1.1.1" valid_ns_or_empty CT_NAMESERVER
   fi
 
-  ask_storage
+  while true; do
+    ask_storage
 
-  prompt_valid "Disk" \
-    $'Disk-Groesse in GB (ganze Zahl, z.B. 16G):\n\nMinimum: 4G' \
-    "16G" valid_disk_size raw
-  DISK_GB="$(disk_to_gb "$raw")"
+    prompt_valid "Disk" \
+      $'Disk-Groesse in GB (ganze Zahl, z.B. 16G):\n\nMinimum: 4G' \
+      "16G" valid_disk_size raw
+    DISK_GB="$(disk_to_gb "$raw")"
+
+    SPACE_NOTE=""
+    avail_kib="$(storage_available_kib "$CT_STORAGE")"
+    if [[ "$avail_kib" =~ ^[0-9]+$ ]] && [ $((DISK_GB * 1048576)) -gt "$avail_kib" ]; then
+      avail_gib=$((avail_kib / 1048576))
+      if ! wt_yesno "Wenig Speicherplatz" \
+        "Storage '$CT_STORAGE' hat nur ${avail_gib} GiB frei,\nangefragt sind ${DISK_GB}G.\n\nThin-Provisioning kann trotzdem funktionieren -\nbeim Volllaufen des Storage kann der Container\njedoch stoppen.\n\nTrotzdem fortfahren?\n(Nein = Storage/Disk erneut waehlen)"; then
+        continue
+      fi
+      SPACE_NOTE="Hinweis: Storage '$CT_STORAGE' hat nur ${avail_gib} GiB frei (Disk ${DISK_GB}G, Thin-Provisioning)."
+    fi
+    break
+  done
 
   prompt_valid "RAM (MB)" \
     $'RAM in MB (512-131072):' \
@@ -659,12 +730,15 @@ collect_interactive() {
     wt_msgbox "Passwoerter unterschiedlich" "Die beiden Passwoerter stimmen nicht ueberein. Bitte erneut eingeben."
   done
 
-  summary="$(printf 'Container-ID: %s\nHostname:     %s\nBridge:       %s\nIP:           %s\nGateway:      %s\nNameserver:   %s\nStorage:      %s\nDisk:         %s GB\nRAM:          %s MB\nCores:        %s\nSSH-Key:      %s\nWeb-UI-User:  %s\nPasswort:     %s' \
+  summary="$(printf 'Container-ID: %s\nHostname:     %s\nBridge:       %s\nIP:           %s\nGateway:      %s\nNameserver:   %s\nStorage:      %s\nDisk:         %s GB\nRAM:          %s MB\nCores:        %s\nZeitzone:     %s\nSSH-Key:      %s\nWeb-UI-User:  %s\nPasswort:     %s' \
     "$VM_ID" "$HOSTNAME" "$BRIDGE" "$CT_IP_ADDR" "${CT_GATEWAY:-(keins)}" "${CT_NAMESERVER:-(keiner)}" \
-    "$CT_STORAGE" "$DISK_GB" "$RAM_MB" "$CPU_CORES" "${SSH_KEY:-(keiner)}" "$SYNC_GUI_USER" \
+    "$CT_STORAGE" "$DISK_GB" "$RAM_MB" "$CPU_CORES" "$TIMEZONE" "${SSH_KEY:-(keiner)}" "$SYNC_GUI_USER" \
     "$([ "$SYNC_PASS_GENERATED" = "1" ] && echo '(generiert)' || echo '(wie eingegeben)')")"
+  if [ -n "$SPACE_NOTE" ]; then
+    summary="${summary}"$'\n'"$SPACE_NOTE"
+  fi
   if ! whiptail --backtitle "$BACKTITLE" --title "Zusammenfassung" --yesno \
-      "${summary}"$'\n\nContainer jetzt anlegen?' 24 78; then
+      "${summary}"$'\n\nContainer jetzt anlegen?' 26 78; then
     msg_info "Abgebrochen - es wurde nichts angelegt."
     exit 0
   fi
@@ -674,7 +748,7 @@ collect_interactive() {
 # Eingaben: nicht-interaktiv (Env-Variablen/Defaults)
 # ---------------------------------------------------------------------
 collect_noninteractive() {
-  local disk_raw err
+  local disk_raw err avail_kib avail_gib
 
   VM_ID="${CT_ID:-$(default_vmid)}"
   must_valid valid_vmid "$VM_ID"
@@ -727,6 +801,14 @@ collect_noninteractive() {
   must_valid valid_disk_size "$disk_raw"
   DISK_GB="$(disk_to_gb "$disk_raw")"
 
+  SPACE_NOTE=""
+  avail_kib="$(storage_available_kib "$CT_STORAGE")"
+  if [[ "$avail_kib" =~ ^[0-9]+$ ]] && [ $((DISK_GB * 1048576)) -gt "$avail_kib" ]; then
+    avail_gib=$((avail_kib / 1048576))
+    msg_warn "Storage '$CT_STORAGE' hat nur ${avail_gib} GiB frei, angefragt sind ${DISK_GB}G (Thin-Provisioning)."
+    SPACE_NOTE="Hinweis: Storage '$CT_STORAGE' hat nur ${avail_gib} GiB frei (Disk ${DISK_GB}G, Thin-Provisioning)."
+  fi
+
   RAM_MB="${CT_RAM:-2048}"
   must_valid valid_ram "$RAM_MB"
   RAM_MB=$((10#$RAM_MB))
@@ -747,7 +829,7 @@ collect_noninteractive() {
     SYNC_PASS_GENERATED=1
   fi
 
-  msg_info "Erstelle Container $VM_ID ($HOSTNAME) auf $CT_STORAGE mit ${DISK_GB}G Disk, ${RAM_MB} MB RAM, ${CPU_CORES} Cores ..."
+  msg_info "Erstelle Container $VM_ID ($HOSTNAME) auf $CT_STORAGE mit ${DISK_GB}G Disk, ${RAM_MB} MB RAM, ${CPU_CORES} Cores, Zeitzone $TIMEZONE ..."
 }
 
 # ---------------------------------------------------------------------
@@ -947,7 +1029,7 @@ run_inner_setup() {
   msg_info "Setup-Log auf dem Host: $inner_log"
   trap - ERR
   set +e
-  pct exec "$VM_ID" -- env INNER_UPDATE="$UPDATE_MODE" INNER_CTID="$VM_ID" bash /root/inner-setup.sh 2>&1 | tee "$inner_log"
+  pct exec "$VM_ID" -- env INNER_UPDATE="$UPDATE_MODE" INNER_CTID="$VM_ID" INNER_TIMEZONE="$TIMEZONE" bash /root/inner-setup.sh 2>&1 | tee "$inner_log"
   rc=${PIPESTATUS[0]}
   set -e
   trap 'on_error $? $LINENO "$BASH_COMMAND"' ERR
@@ -1026,7 +1108,7 @@ run_update_flow() {
 
   if [ "$NONINTERACTIVE" != "1" ] && [ "$confirm_mode" != "no-confirm" ]; then
     if ! whiptail --backtitle "$BACKTITLE" --title "Update" --yesno \
-        "Container $VM_ID${ct_hostname:+ ($ct_hostname)} aktualisieren?\n\nAktualisiert Skripte, Cronjobs, Rechte und fehlende Schema-Dateien.\nBestehende Vault-Dateien und Syncthing-Zugangsdaten bleiben erhalten." 16 78; then
+        "Container $VM_ID${ct_hostname:+ ($ct_hostname)} aktualisieren?\n\nAktualisiert Skripte, Cronjobs, Rechte, Zeitzone und fehlende Schema-Dateien.\nBestehende Vault-Dateien und Syncthing-Zugangsdaten bleiben erhalten." 16 78; then
       msg_info "Abgebrochen."
       exit 0
     fi
@@ -1127,6 +1209,8 @@ finalize() {
     msg_info "Passwort: wie eingegeben (gespeichert in /root/setup.env im Container)."
   fi
   echo
+  msg_info "Status pruefen:  secondbrain status ${VM_ID}   (ausfuehrlich: secondbrain doctor ${VM_ID})"
+  echo
   msg_info "Update spaeter: Installer erneut starten (bietet Update an) oder:"
   msg_info "  bash -c \"\$(wget -qLO - ${RAW_INSTALL_URL})\" _ --update ${VM_ID}"
   echo
@@ -1196,6 +1280,80 @@ resolve_inner_script() {
   exit 1
 }
 
+resolve_cli_script() {
+  local self_dir="" tmp i
+
+  if [ -n "${SECONDBRAIN_CLI_FILE:-}" ]; then
+    if [ -r "$SECONDBRAIN_CLI_FILE" ]; then
+      HOST_CLI_SCRIPT="$(readlink -f "$SECONDBRAIN_CLI_FILE")"
+      return 0
+    fi
+    msg_warn "SECONDBRAIN_CLI_FILE nicht lesbar: $SECONDBRAIN_CLI_FILE"
+  fi
+
+  if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+    self_dir="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+  fi
+  if [ -n "$self_dir" ] && [ -r "$self_dir/secondbrain-cli.sh" ]; then
+    HOST_CLI_SCRIPT="$self_dir/secondbrain-cli.sh"
+    return 0
+  fi
+
+  tmp="$(mktemp)"
+  add_cleanup "$tmp"
+  for i in 1 2 3; do
+    if command -v curl >/dev/null 2>&1; then
+      if curl -fsSL --max-time 20 "$CLI_URL" -o "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+        HOST_CLI_SCRIPT="$tmp"
+        return 0
+      fi
+    elif command -v wget >/dev/null 2>&1; then
+      if wget -qO "$tmp" --timeout=20 "$CLI_URL" 2>/dev/null && [ -s "$tmp" ]; then
+        HOST_CLI_SCRIPT="$tmp"
+        return 0
+      fi
+    fi
+    msg_warn "Download von secondbrain-cli.sh fehlgeschlagen (Versuch $i/3) ..."
+    sleep 2
+  done
+  msg_warn "Host-CLI secondbrain konnte nicht geladen werden - Installer laeuft ohne Host-CLI weiter."
+  HOST_CLI_SCRIPT=""
+  return 0
+}
+
+install_host_cli() {
+  local bindir target tmp bak
+  [ -n "$HOST_CLI_SCRIPT" ] && [ -r "$HOST_CLI_SCRIPT" ] || return 0
+  bindir="${SECONDBRAIN_HOST_BIN_DIR:-/usr/local/bin}"
+  target="$bindir/secondbrain"
+  if ! mkdir -p "$bindir" 2>/dev/null; then
+    msg_warn "Host-CLI: Verzeichnis $bindir nicht anlegbar - uebersprungen."
+    return 0
+  fi
+  tmp="$(mktemp "$bindir/.secondbrain.XXXXXX" 2>/dev/null || true)"
+  if [ -z "$tmp" ]; then
+    msg_warn "Host-CLI: Temp-Datei in $bindir nicht anlegbar - uebersprungen."
+    return 0
+  fi
+  if ! cp "$HOST_CLI_SCRIPT" "$tmp" 2>/dev/null || ! chmod 755 "$tmp" 2>/dev/null; then
+    rm -f "$tmp" 2>/dev/null || true
+    msg_warn "Host-CLI: Kopieren nach $target fehlgeschlagen - uebersprungen."
+    return 0
+  fi
+  if [ -e "$target" ] && ! grep -q 'SecondBrain Host-CLI' "$target" 2>/dev/null; then
+    bak="${target}.bak"
+    if cp -p "$target" "$bak" 2>/dev/null; then
+      msg_warn "Vorhandene Datei $target gesichert nach $bak."
+    fi
+  fi
+  if ! mv -f "$tmp" "$target" 2>/dev/null; then
+    rm -f "$tmp" 2>/dev/null || true
+    msg_warn "Host-CLI: Installieren nach $target fehlgeschlagen - uebersprungen."
+    return 0
+  fi
+  msg_ok "Host-CLI installiert: secondbrain status|doctor [VMID]"
+}
+
 run_create_flow() {
   PHASE="Eingaben"
   if [ "$NONINTERACTIVE" = "1" ]; then
@@ -1240,6 +1398,7 @@ main() {
   header
   root_check
   check_pve
+  prepare_timezone
 
   if [ "$NONINTERACTIVE" != "1" ]; then
     if [ ! -t 0 ] && [ ! -t 1 ]; then
@@ -1250,6 +1409,8 @@ main() {
   fi
 
   resolve_inner_script
+  resolve_cli_script
+  install_host_cli
 
   if [ "$UPDATE_MODE" = "1" ]; then
     run_update_flow
