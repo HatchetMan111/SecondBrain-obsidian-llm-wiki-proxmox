@@ -64,7 +64,7 @@ done
 [ "$apt_ok" = "1" ] || die "apt-get update ist nach 10 Versuchen fehlgeschlagen (Netzwerk/DNS pruefen)."
 
 if ! apt-get install -y --no-install-recommends \
-    curl git jq syncthing apache2-utils cron ca-certificates >/tmp/apt-install.log 2>&1; then
+    curl git jq syncthing cron ca-certificates >/tmp/apt-install.log 2>&1; then
   tail -n 30 /tmp/apt-install.log || true
   die "Paketinstallation fehlgeschlagen (apt-get install)."
 fi
@@ -177,20 +177,16 @@ else
   log "[5/9] Web-UI-Zugang einrichten (User: $SYNC_GUI_USER)"
   [ -n "$SYNC_GUI_PASS" ] || die "SYNC_GUI_PASS fehlt (setup.env)."
 
-  BCRYPT="$(printf '%s' "$SYNC_GUI_PASS" | htpasswd -niB -C 10 "$SYNC_GUI_USER" 2>/dev/null | cut -d: -f2 || true)"
-  if [ -z "$BCRYPT" ]; then
-    BCRYPT="$(htpasswd -nbB "$SYNC_GUI_USER" "$SYNC_GUI_PASS" 2>/dev/null | cut -d: -f2 || true)"
-  fi
-  [ -n "$BCRYPT" ] || die "Bcrypt-Hash konnte nicht erzeugt werden (apache2-utils/htpasswd)."
-  # htpasswd liefert '$2y$' (OpenBSD-Variante). Go-bcrypt in Syncthing
-  # akzeptiert das nicht zuverlaessig -> auf '$2a$' normalisieren.
-  BCRYPT="$(printf '%s' "$BCRYPT" | sed 's/^\$2y\$/\$2a\$/')"
-
+  # Wichtig: Die Syncthing-Config-API erwartet das Passwort im Klartext und
+  # hasht es beim Speichern selbst (Syncthing 1.19 hasht auch einen bereits
+  # uebergebenen Bcrypt-Hash erneut -> Login unmoeglich). Daher hier Klartext
+  # senden; die temporaere Datei ist nur fuer root lesbar (600) und wird
+  # sofort geloescht.
   TMP_GUI="$(mktemp)"
   chmod 600 "$TMP_GUI"
   if ! curl -fsS -H "X-API-Key: $API_KEY" \
       "http://127.0.0.1:${GUI_PORT}/rest/config/gui" \
-    | jq --arg user "$SYNC_GUI_USER" --arg pass "$BCRYPT" --arg key "$API_KEY" \
+    | jq --arg user "$SYNC_GUI_USER" --arg pass "$SYNC_GUI_PASS" --arg key "$API_KEY" \
         '. + {enabled:true, address:"0.0.0.0:8384", user:$user, password:$pass, useTLS:false, sendBasicAuthPrompt:false, insecureAdminAccess:false, apiKey:$key}' \
       > "$TMP_GUI"; then
     rm -f "$TMP_GUI"
@@ -206,29 +202,37 @@ else
     die "GUI-Konfiguration konnte nicht gespeichert werden (HTTP ${GUI_HTTP:-keine Antwort})."
   fi
 
-  # Login sofort verifizieren, damit ein falscher Bcrypt-Hash nicht erst
-  # vom Nutzer als "komme nicht ins Web-UI" bemerkt wird.
+  # Login sofort verifizieren, damit falsche Zugangsdaten nicht erst vom
+  # Nutzer bemerkt werden. Geprueft wird GET / (GUI) mit HTTP-Basic-Auth:
+  # /rest/* ist CSRF-geschuetzt und liefert ohne CSRF-Token auch bei
+  # korrekten Zugangsdaten 403, daher ist GET / der passende Auth-Test.
   gui_login_code() {
     curl -s -o /dev/null -w '%{http_code}' --max-time 3 \
       -u "$SYNC_GUI_USER:$SYNC_GUI_PASS" \
-      "http://127.0.0.1:${GUI_PORT}/rest/system/status" 2>/dev/null || true
+      "http://127.0.0.1:${GUI_PORT}/" 2>/dev/null || true
+  }
+  gui_login_ok() {
+    case "$1" in
+      200|302|303) return 0 ;;
+      *) return 1 ;;
+    esac
   }
   GUI_TEST=""
   for _ in 1 2 3 4 5 6 7 8; do
     GUI_TEST="$(gui_login_code)"
-    if [ "$GUI_TEST" = "200" ]; then
+    if gui_login_ok "$GUI_TEST"; then
       break
     fi
     sleep 2
   done
-  if [ "$GUI_TEST" != "200" ]; then
+  if ! gui_login_ok "$GUI_TEST"; then
     log "Login-Test fehlgeschlagen (HTTP ${GUI_TEST:-keine Antwort}) - Neustart und zweiter Versuch ..."
     systemctl restart syncthing@syncthing.service || true
     wait_syncthing_api 20 || true
     sleep 2
     GUI_TEST="$(gui_login_code)"
   fi
-  if [ "$GUI_TEST" = "200" ]; then
+  if gui_login_ok "$GUI_TEST"; then
     log "Web-UI-Login verifiziert (User: $SYNC_GUI_USER)."
   else
     log "WARNUNG: Web-UI-Login-Test fehlgeschlagen (HTTP ${GUI_TEST:-keine Antwort})."

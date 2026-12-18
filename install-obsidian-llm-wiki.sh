@@ -13,7 +13,7 @@
 # =====================================================================
 # shellcheck disable=SC1090
 
-INSTALLER_VERSION="3.0.0"
+INSTALLER_VERSION="3.0.1"
 RAW_INSTALL_URL="https://raw.githubusercontent.com/HatchetMan111/SecondBrain-obsidian-llm-wiki-proxmox/main/install-obsidian-llm-wiki.sh"
 INNER_URL="${SECONDBRAIN_INNER_URL:-https://raw.githubusercontent.com/HatchetMan111/SecondBrain-obsidian-llm-wiki-proxmox/main/setup-inner.sh}"
 

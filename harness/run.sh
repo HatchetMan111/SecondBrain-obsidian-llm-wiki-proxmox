@@ -585,7 +585,7 @@ reset_state
 CASE_ARGS=(--version)
 run_outer
 assert_rc 0 "Version rc=0"
-assert_out_has "Installer v3.0.0" "Version ausgegeben"
+assert_out_has "Installer v3.0.1" "Version ausgegeben"
 reset_state
 CASE_ARGS=(--help)
 run_outer

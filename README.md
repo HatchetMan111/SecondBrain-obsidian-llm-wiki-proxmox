@@ -156,10 +156,11 @@ Was das Update macht:
 3. **Template**: wählt das neueste passende `debian-12-standard` (Fallback: `debian-13-standard`) für die Host-Architektur und lädt es bei Bedarf in den `vztmpl`-Storage
 4. **Container**: `pct create` – unprivilegiert, `--onboot 1`, `--features nesting=1,keyctl=1`,
    Thin-Pool-Storage bevorzugt, `--start 1`
-5. **Software im Container**: installiert `syncthing`, `git`, `jq`, `curl`, `apache2-utils`,
-   `cron`, `ca-certificates` (mit Retry für `apt-get update`)
+5. **Software im Container**: installiert `syncthing`, `git`, `jq`, `curl`, `cron`,
+   `ca-certificates` (mit Retry für `apt-get update`)
 6. **Syncthing**: eigener Systembenutzer `syncthing`, systemd-Drop-in, Web-UI mit Auth auf
-   `0.0.0.0:8384` (Bcrypt-Hash wird auf `$2a$` normalisiert und der Login sofort verifiziert),
+   `0.0.0.0:8384` (Passwort wird über die Syncthing-Config-API gesetzt – Syncthing hasht es
+   selbst – und der Login sofort per Basic-Auth-Check gegen `GET /` verifiziert),
    beide Folder `work`/`private` mit Staggered File Versioning (30 Tage) vorkonfiguriert,
    IDs `work`/`private` (bestehende Folder werden anhand des Pfads erkannt und nicht dupliziert)
 7. **Vaults**: legt für `work` und `private` je die Karpathy-Struktur an:
@@ -466,7 +467,7 @@ Folder-API, Scaffolding, Cron-Dateien und `DEVICE-SETUP.md`.
 ShellCheck (`.github/workflows/shellcheck.yml`) prüft `install-obsidian-llm-wiki.sh`,
 `setup-inner.sh` und die Harness-Scripts bei jedem Push.
 
-## Änderungen in v3.0.0 (Bug- & UI-Fixes)
+## Änderungen in v3.0.1 (Bug- & UI-Fixes)
 
 - Eingebettetes Base64-Setup entfernt → separates, lesbares `setup-inner.sh` (der alte
   sichtbare `INNER_BLOCK` war veraltet gegenüber dem Base64-Block)
@@ -479,7 +480,10 @@ ShellCheck (`.github/workflows/shellcheck.yml`) prüft `install-obsidian-llm-wik
   Templates werden erkannt
 - Syncthing-Folder per REST: JSON korrigiert (Versioning-Params als Strings, gültige
   jq-Keys, `label`-Variable umbenannt) – vorher schlug die Folder-Anlage fehl
-- Web-UI-Login: Bcrypt-Hash-Normalisierung `$2y$`→`$2a$` + sofortige Verifikation
+- Web-UI-Login: Passwort wird als Klartext an die Syncthing-Config-API übergeben und von
+  Syncthing gehasht (Syncthing 1.19 hasht einen übergebenen Bcrypt-Hash sonst erneut →
+  Login unmöglich); Login-Check gegen `GET /` statt `/rest/system/status` (dort blockt
+  Syncthing ohne CSRF-Token mit 403)
 - Debian-13/Syncthing-1.29-Kompatibilität: Config-Pfad wird dynamisch ermittelt
 - Update-Modus (`--update`) mit Idempotenz: keine Überschreibung von Vault-Inhalten,
   Zugangsdaten oder Folder-IDs; Git-Init committet nur neue Repos

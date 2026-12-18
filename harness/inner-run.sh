@@ -334,8 +334,12 @@ else
         if [[ "${MOCK_GUI_PUT_FAIL:-0}" == "1" ]]; then
           code=500
           body="mock put fail"
-        elif [[ -f "$df" ]] && jq -e '.user and .password' "$df" >/dev/null 2>&1; then
-          cp "$df" "$ST/gui.json"
+        elif [[ -f "$df" ]] && jq -e '.user and (.password | length > 0)' "$df" >/dev/null 2>&1; then
+          # Syncthing-Verhalten nachbilden: Klartext-Passwort wird beim
+          # Speichern gehasht (ein bereits gehashter Wert wuerde erneut gehasht).
+          cp "$df" "$ST/gui-put.json"
+          plain="$(jq -r '.password' "$df")"
+          jq --arg h "\$2a\$10\$$(printf '%s' "$plain" | base64 -w0)" '.password = $h' "$df" > "$ST/gui.json"
         else
           code=400
           body="invalid gui json"
@@ -496,10 +500,15 @@ if jq -e '.user == "admin" and (.password | startswith("$2a$10$"))' "$STATE/gui.
 else
   fail "GUI-Passwort nicht korrekt normalisiert: $(jq -r '.password' "$STATE/gui.json" 2>/dev/null | cut -c1-12)"
 fi
-if jq -e '.password | startswith("$2y$")' "$STATE/gui.json" >/dev/null 2>&1; then
-  fail "GUI-Passwort enthaelt noch \$2y\$"
+if jq -e '.password == "geheim123"' "$STATE/gui-put.json" >/dev/null 2>&1; then
+  pass "GUI-PUT sendet Klartext-Passwort an Syncthing (kein Doppel-Hash)"
 else
-  pass "GUI-Passwort ist nicht mehr \$2y\$"
+  fail "GUI-PUT-Payload enthaelt nicht das Klartext-Passwort"
+fi
+if jq -e '.password | startswith("$2a$10$")' "$STATE/gui.json" >/dev/null 2>&1; then
+  pass "gespeicherter Hash ist \$2a\$ (von Syncthing gehasht)"
+else
+  fail "gespeicherter Hash nicht \$2a\$"
 fi
 if jq -e 'length == 2' "$STATE/folders.json" >/dev/null 2>&1; then pass "2 Syncthing-Folder angelegt"; else fail "Folder-Anzahl != 2"; fi
 assert_file_has "$STATE/folders.json" "\"label\": \"work\"" "Folder work"
@@ -526,6 +535,7 @@ assert_file_has "$SB/root/DEVICE-SETUP.md" "(User: \`admin\`)" "DEVICE-SETUP: We
 assert_file_has "$SB/root/DEVICE-SETUP.md" "-> \`work\`" "DEVICE-SETUP: Folder work"
 if [[ "$(stat -c '%a' "$SB/root/DEVICE-SETUP.md")" == "600" ]]; then pass "DEVICE-SETUP Rechte 600"; else fail "DEVICE-SETUP Rechte: $(stat -c '%a' "$SB/root/DEVICE-SETUP.md")"; fi
 assert_file_has "$STATE/curl-calls.txt" "-X PUT" "GUI-Config per PUT gesetzt"
+assert_file_has "$STATE/curl-calls.txt" "-u admin:geheim123 http://127.0.0.1:8384/" "Login-Check gegen GET /"
 assert_file_has "$STATE/curl-calls.txt" "/rest/config/folders" "Folder-API genutzt"
 assert_file_has "$STATE/systemctl-calls.txt" "enable syncthing@syncthing.service" "Dienst enabled"
 assert_file_has "$STATE/systemctl-calls.txt" "restart syncthing@syncthing.service" "Dienst gestartet"
